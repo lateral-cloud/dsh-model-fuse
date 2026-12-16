@@ -273,6 +273,7 @@ window.__ModuleLoader__.load({
 
     function directoryView(sessionId, state) {
       if (!state || !DIRECTORY_FILTER.ready) return state
+      if (state[DIRECTORY_VIEW_MARK]) return state
       const groups = Array.isArray(state.groups) ? state.groups : []
       const pid = DIRECTORY_FILTER.providerId
       const selected = (state.pending || state.current) || null
@@ -321,13 +322,13 @@ window.__ModuleLoader__.load({
         const current = mapSelection(base.current)
         const pending = mapSelection(base.pending)
         const displayed = pending || current
-        return {
+        return markDirectoryView({
           ...base,
           groups: visibleGroups,
           current,
           pending,
           routable: Boolean(displayed) && directoryHasModel({ groups: visibleGroups }, displayed),
-        }
+        })
       }
       const hidden = new Set(DIRECTORY_FILTER.hidden)
       const selectedReal = selected && selected.provider !== pid
@@ -344,7 +345,7 @@ window.__ModuleLoader__.load({
         })
         if (models.length > 0) realGroups.push(models.length === group.models.length ? group : { ...group, models })
       }
-      const out = { ...base, groups: realGroups }
+      const out = markDirectoryView({ ...base, groups: realGroups })
       if (selected) out.routable = directoryHasModel({ groups: realGroups }, selected)
       return out
     }
@@ -384,9 +385,22 @@ window.__ModuleLoader__.load({
       return firstHidden
     }
 
+    const DIRECTORY_VIEW_MARK = Symbol.for('model-fuse.directory-view')
+    const DIRECTORY_WRAPPER_MARK = Symbol.for('model-fuse.directory-for-original')
+
+    const markDirectoryView = view => {
+      if (view && typeof view === 'object') {
+        try {
+          Object.defineProperty(view, DIRECTORY_VIEW_MARK, { value: true, enumerable: false })
+        } catch { /* snapshots are plain objects created here */ }
+      }
+      return view
+    }
+
     const directoryPatch = {
       targets: new Set(),
       wrappers: new Map(),
+      proxyToReal: new WeakMap(),
       cleanup: [],
       originalFor: new WeakMap(),
     }
@@ -454,6 +468,15 @@ window.__ModuleLoader__.load({
 
     function wrapDirectory(real, sessionId) {
       if (!real || !real.store) return real
+      // A caller may hand back a proxy produced by an earlier wrapper chain
+      // (for example after a reload or when two Cordis aliases resolve to the
+      // same service). Unwrap it before consulting the cache so the view is
+      // never filtered twice.
+      let depth = 0
+      while (directoryPatch.proxyToReal.has(real) && depth < 16) {
+        real = directoryPatch.proxyToReal.get(real)
+        depth += 1
+      }
       const existing = directoryPatch.wrappers.get(real)
       if (existing) return existing
       let cached = null
@@ -517,6 +540,7 @@ window.__ModuleLoader__.load({
         try { offSource() } catch { /* ignore */ }
         DIRECTORY_FILTER.listeners.delete(onFilter)
         directoryPatch.wrappers.delete(real)
+        directoryPatch.proxyToReal.delete(proxy)
         if (storeReplaced) {
           try {
             if (originalStoreDescriptor) Object.defineProperty(real, 'store', originalStoreDescriptor)
@@ -554,29 +578,38 @@ window.__ModuleLoader__.load({
         },
       })
       directoryPatch.wrappers.set(real, proxy)
+      directoryPatch.proxyToReal.set(proxy, real)
       return proxy
     }
 
     function patchDirectoryFor(service) {
       if (!service || typeof service.directoryFor !== 'function') return
-      const targets = [service]
+      // Cordis wraps services in a traceable Proxy whose assignments write
+      // through to the raw service. Patching both the proxy and the raw target
+      // would therefore make the second pass wrap the first pass's wrapper,
+      // causing every directory view to be filtered twice. Patch exactly one
+      // canonical target: the raw service when exposed.
       const raw = service[Symbol.for('cordis.original')]
-      if (raw && raw !== service) targets.push(raw)
-      for (const target of targets) {
-        if (directoryPatch.targets.has(target)) continue
-        const original = target.directoryFor
-        const wrapped = function directoryFor(sessionId) {
-          return wrapDirectory(original.call(target, sessionId), sessionId)
-        }
-        try {
-          target.directoryFor = wrapped
-          directoryPatch.targets.add(target)
-          directoryPatch.originalFor.set(target, original)
-          directoryPatch.cleanup.push(() => {
-            if (target.directoryFor === wrapped) target.directoryFor = original
-          })
-        } catch { /* another patch owns this target */ }
+      const target = raw && typeof raw.directoryFor === 'function' ? raw : service
+      if (directoryPatch.targets.has(target)) return
+      let original = target.directoryFor
+      if (typeof original !== 'function') return
+      // If a previous module instance left a wrapper behind, restore the real
+      // resolver instead of stacking another wrapper on top of it.
+      if (original[DIRECTORY_WRAPPER_MARK]) original = original[DIRECTORY_WRAPPER_MARK]
+      if (typeof original !== 'function') return
+      const wrapped = function directoryFor(sessionId) {
+        return wrapDirectory(original.call(target, sessionId), sessionId)
       }
+      try { wrapped[DIRECTORY_WRAPPER_MARK] = original } catch { /* functions are extensible */ }
+      try {
+        target.directoryFor = wrapped
+        directoryPatch.targets.add(target)
+        directoryPatch.originalFor.set(target, original)
+        directoryPatch.cleanup.push(() => {
+          if (target.directoryFor === wrapped) target.directoryFor = original
+        })
+      } catch { /* another patch owns this target */ }
     }
 
     function attachModelDirectories(directories) {
@@ -599,6 +632,7 @@ window.__ModuleLoader__.load({
       }
       directoryPatch.targets.clear()
       directoryPatch.wrappers.clear()
+      directoryPatch.proxyToReal = new WeakMap()
       modelDirectoriesService = null
     }
 

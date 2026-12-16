@@ -545,6 +545,78 @@ test('wrapped directory replaces the store, forwards native transitions and swit
   assert.equal(service.directoryFor, originalDirectoryFor, 'the original directoryFor is restored on dispose')
 })
 
+test('Cordis-style traceable service directoryFor is wrapped once and keeps aggregate models visible', async () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const groups = [
+    { id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
+    { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }] },
+  ]
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse',
+    hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [
+        { provider: 'p', model: 'a', fakeId: 'pool--a' },
+        { provider: 'p', model: 'b', fakeId: 'pool--b' },
+      ],
+    }],
+  })
+  const base = memoryStore({
+    current: { provider: 'model-fuse', model: 'pool--a' }, groups, status: 'ready', pending: null, error: null,
+  })
+  const real = {
+    store: base,
+    async load() { return this.store.getSnapshot() },
+    async select() {},
+  }
+  const originalDirectoryFor = function directoryFor() { return real }
+  const raw = { directoryFor: originalDirectoryFor }
+  // Model the Cordis traceable service: methods read through to the raw
+  // object, assignments write through to it, and the original symbol exposes
+  // that same raw object.
+  const service = new Proxy(raw, {
+    get(target, prop) {
+      if (prop === Symbol.for('cordis.original')) return target
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+    set(target, prop, value) {
+      Reflect.set(target, prop, value)
+      return true
+    },
+  })
+  t.patchDirectoryFor(service)
+  try {
+    const viaService = service.directoryFor('s1')
+    const viaRaw = raw.directoryFor('s1')
+    assert.equal(viaService, viaRaw, 'the proxy and raw target share one wrapped directory')
+    assert.notEqual(viaService, real)
+    assert.notEqual(raw.directoryFor, originalDirectoryFor, 'the raw target is patched so proxy reads see it')
+    const snapshot = viaService.store.getSnapshot()
+    assert.deepEqual(plain(snapshot.current), { provider: 'p', model: 'pool--a' })
+    assert.deepEqual(plain(snapshot.groups.map(group => group.id)), ['p'])
+    assert.deepEqual(plain(snapshot.groups[0].models.map(model => model.id)), ['pool--a', 'pool--b'])
+
+    // Feeding an already-derived view back through the filter must be a no-op.
+    const viewedAgain = t.directoryView('s1', snapshot)
+    assert.equal(viewedAgain, snapshot)
+    assert.equal(viewedAgain.groups.length, 1)
+
+    // Rewrapping the returned proxy must reuse it instead of stacking a second
+    // viewStore and filtering the fake models away.
+    const rewrapped = t.wrapDirectory(viaService, 's1')
+    assert.equal(rewrapped, viaService)
+    assert.equal(rewrapped.store.getSnapshot().groups.length, 1)
+    assert.equal(service.directoryFor('s1'), viaService)
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+  assert.equal(raw.directoryFor, originalDirectoryFor, 'the resolver on the raw target is restored on dispose')
+  assert.equal(real.store, base, 'the original base store is restored on dispose')
+})
+
 test('stale shared model catalog is refreshed when live state is missing fake models', async () => {
   const { exported } = loadClient()
   const t = exported.__test
