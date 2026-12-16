@@ -142,8 +142,9 @@ export function apply(ctx, config = {}) {
   })
 
   const about = () => {
-    const state = store.snapshot()
     const now = store.now()
+    store.pruneExpired(now)
+    const state = store.snapshot()
     const modelRows = []
     for (const aggregate of state.aggregates) {
       const rotation = state.rotation[aggregate.id] ?? { active: null, bySession: {} }

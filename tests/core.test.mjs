@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   PROVIDER_ID, keyOf, parseKey, classifyQuotaFailure, classifyFailure, parseRecoveryAfterMs,
-  commitsAnswer, DEFAULT_COOLDOWN_MS, DEFAULT_RISK_COOLDOWN_MS, DEFAULT_AUTH_COOLDOWN_MS,
+  commitsAnswer, DEFAULT_COOLDOWN_MS, DEFAULT_RATE_COOLDOWN_MS, DEFAULT_RISK_COOLDOWN_MS, DEFAULT_AUTH_COOLDOWN_MS,
   DEFAULT_UNAVAILABLE_COOLDOWN_MS, DEFAULT_TIMEOUT_COOLDOWN_MS, DEFAULT_TRANSIENT_COOLDOWN_MS,
 } from '../lib/protocol.js'
 import { estimateRequestTokens, estimateTextTokens, fitsWindow } from '../lib/context.js'
@@ -13,6 +13,7 @@ import { FuseStore } from '../lib/store.js'
 import { FuseLlmAdapter } from '../lib/adapter.js'
 import { Continuations } from '../lib/continuation.js'
 import { presentCatalog } from '../lib/catalog.js'
+import { SelectionLedger } from '../lib/selection.js'
 
 function tempFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-store-'))
@@ -901,4 +902,191 @@ test('presentation catalog hides selected real models only, removes empty groups
   assert.deepEqual(got.groups[1].models.map(m => m.id), ['pool'])
   assert.equal(catalog.groups[0].models.length, 2)
   assert.equal(got.hiddenCount, 2)
+})
+
+test('selection ledger bounds both LRU levels and reports ambiguous usage signatures as unknown', () => {
+  const ledger = new SelectionLedger({ capacity: 16 })
+  const usage = { inputTokens: 11, outputTokens: 7 }
+  const signature = SelectionLedger.signature(usage)
+  const member = { provider: 'p', model: 'm' }
+  for (let i = 0; i < 16; i++) ledger.record(`agg-${i}`, signature, member)
+  assert.equal(ledger.entries.size, 16)
+  // Touch agg-0 so agg-1, not agg-0, becomes the oldest aggregate.
+  ledger.record('agg-0', signature, member)
+  ledger.record('agg-16', signature, member)
+  assert.equal(ledger.entries.size, 16)
+  assert.equal(ledger.entries.has('agg-0'), true)
+  assert.equal(ledger.entries.has('agg-1'), false)
+  assert.equal(ledger.lookup('agg-0', usage).model, 'm')
+
+  // Two different routes sharing the same token counters cannot be attributed safely.
+  ledger.record('agg-0', signature, { provider: 'p', model: 'other' })
+  assert.equal(ledger.lookup('agg-0', usage), null)
+  ledger.record('agg-0', signature, member)
+  assert.equal(ledger.lookup('agg-0', usage), null)
+
+  for (let i = 0; i < 70; i++) {
+    const unique = SelectionLedger.signature({ inputTokens: 100 + i, outputTokens: 1 })
+    ledger.record('agg-0', unique, member)
+  }
+  assert.equal(ledger.entries.get('agg-0').size, 64)
+  assert.equal(ledger.lookup('agg-0', { inputTokens: 0, outputTokens: 0 }), null)
+})
+
+test('HTTP-date retry hints become relative milliseconds when failures are classified', () => {
+  const now = Date.UTC(2026, 11, 16, 0, 0, 0)
+  const retryAfter = new Date(now + 5 * 60_000).toUTCString()
+  const quota = classifyQuotaFailure({ status: 429, code: 'QUOTA_EXHAUSTED', message: 'quota exceeded', retryAfter }, now)
+  assert.equal(quota.kind, 'quota')
+  assert.equal(quota.retryAfterMs, 5 * 60_000)
+  const failure = classifyFailure({ status: 429, message: 'quota exceeded for this model', retryAfter }, now)
+  assert.equal(failure.kind, 'quota')
+  assert.equal(failure.retryAfterMs, 5 * 60_000)
+  const forbiddenQuota = classifyFailure({ status: 403, code: 'PERMISSION', message: 'quota exceeded for this model', retryAfter }, now)
+  assert.equal(forbiddenQuota.kind, 'quota')
+  assert.equal(forbiddenQuota.retryAfterMs, 5 * 60_000)
+  const past = classifyQuotaFailure({ status: 429, message: 'quota exceeded', retryAfter: new Date(now - 60_000).toUTCString() }, now)
+  assert.equal(past.retryAfterMs, 1000)
+})
+
+test('short retry hints never undercut configured cooldown floors while longer hints extend them', () => {
+  const now = 1_800_000_000_000
+  const store = new FuseStore({ now: () => now, logger: { warn() {} } })
+  const rate = store.recordFailure('p', 'rl', { message: 'rate limited' }, { classification: { kind: 'rate_limit', retryAfterMs: 1000 } })
+  assert.equal(rate.until, now + DEFAULT_RATE_COOLDOWN_MS)
+  const quotaFromFailure = store.recordFailure('p', 'q1', { providerRetryAfterMs: 1000, message: 'used up' }, { classification: { kind: 'quota' } })
+  assert.equal(quotaFromFailure.until, now + DEFAULT_COOLDOWN_MS)
+  const longer = store.recordFailure('p', 'q2', { message: 'used up' }, { classification: { kind: 'quota', retryAfterMs: 2 * 3600_000 } })
+  assert.equal(longer.until, now + 2 * 3600_000)
+  const duplicate = store.recordFailure('p', 'q2', { message: 'used up' }, { classification: { kind: 'quota', retryAfterMs: 1000 } })
+  assert.equal(duplicate.until, longer.until)
+})
+
+test('expired holds are pruned on load and at runtime while open-ended manual holds survive', async t => {
+  const file = tempFile(t)
+  let now = 1_800_000_000_000
+  const store = new FuseStore({ file, now: () => now, logger: { warn() {} } })
+  store.recordFailure('p', 'a', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
+  store.recordFailure('r', 'x', { code: 'PERMISSION' }, { classification: { kind: 'risk', scope: 'provider' } })
+  store.recordFailure('m', 'manual', { code: 'MANUAL' }, { classification: { kind: 'quota' }, persist: false })
+  await store.flush()
+
+  now += DEFAULT_COOLDOWN_MS + 1
+  const reloaded = new FuseStore({ file, now: () => now, logger: { warn() {} } })
+  let snap = reloaded.snapshot()
+  assert.equal(Object.hasOwn(snap.quotas, keyOf('p', 'a')), false)
+  assert.equal(snap.quotas[keyOf('m', 'manual')].until, null)
+  assert.equal(snap.providerHolds.r.kind, 'risk')
+
+  now += DEFAULT_RISK_COOLDOWN_MS
+  assert.equal(reloaded.pruneExpired(now), true)
+  snap = reloaded.snapshot()
+  assert.deepEqual(snap.providerHolds, {})
+  assert.equal(snap.quotas[keyOf('m', 'manual')].until, null)
+  assert.equal(reloaded.pruneExpired(now), false)
+  await reloaded.flush()
+  const third = new FuseStore({ file, now: () => now + 1, logger: { warn() {} } })
+  assert.deepEqual(third.snapshot().providerHolds, {})
+  assert.equal(third.snapshot().quotas[keyOf('m', 'manual')].until, null)
+})
+
+test('slow or failing persistence never blocks failover or partial-output handling', { timeout: 2000 }, async t => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const first = harness(t, {
+    handlers: {
+      a: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } }],
+      b: [{ type: 'text-delta', text: 'fast failover' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  first.store.flush = () => pending
+  const firstChunks = await collect(first.adapter, { messages: [], sessionId: 'slow-failover' })
+  assert.deepEqual(first.calls.map(call => call.model), ['a', 'b'])
+  assert.equal(firstChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'fast failover')
+
+  const second = harness(t, {
+    handlers: {
+      a: [
+        { type: 'text-delta', text: 'Partial answer. ' },
+        { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } },
+      ],
+      b: [],
+    },
+  })
+  second.store.flush = () => pending
+  const secondChunks = await collect(second.adapter, { messages: [], sessionId: 'slow-partial' })
+  assert.equal(secondChunks.at(-1).reason.kind, 'stop')
+  assert.ok(second.adapter.partial.get('slow-partial'))
+  release()
+  await pending
+
+  const warnings = []
+  const third = harness(t, {
+    handlers: {
+      a: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } }],
+      b: [{ type: 'text-delta', text: 'still served' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  third.store.flush = async () => { throw new Error('disk full') }
+  third.logger.warn = message => warnings.push(String(message))
+  const thirdChunks = await collect(third.adapter, { messages: [], sessionId: 'disk-failure' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(thirdChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'still served')
+  assert.match(warnings.join('\n'), /could not persist state: disk full/)
+})
+
+test('continuation fallback still checks context fitness after the preferred successor becomes unavailable', async t => {
+  const now = 1_800_000_000_000
+  const messages = [{ role: 'user', content: 'x'.repeat(12000) }]
+  const partialHandler = {
+    a: [
+      { type: 'text-delta', text: 'Partial.' },
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } },
+    ],
+    b: [], c: [], d: [],
+  }
+  const wire = (h, sessionId) => {
+    const handlers = new Map()
+    const followups = []
+    const session = { id: sessionId }
+    const agent = { id: sessionId, session, model: { current: () => ({ provider: PROVIDER_ID, model: 'primary' }) }, followup: message => followups.push(message) }
+    const ctx = { on: (name, fn) => { handlers.set(name, fn); return () => handlers.delete(name) }, agents: { get: () => agent } }
+    const cont = new Continuations({ ctx, store: h.store, adapter: h.adapter, logger: { info() {}, warn() {} }, schedule: fn => fn() })
+    t.after(() => cont.dispose())
+    cont.attach()
+    return { handlers, followups, session, cont }
+  }
+
+  const hasLargeFallback = harness(t, {
+    now: () => now,
+    members: [['fake', 'a'], ['fake', 'b'], ['fake', 'c'], ['fake', 'd']],
+    windows: { c: 1000 },
+    handlers: partialHandler,
+  })
+  await collect(hasLargeFallback.adapter, { messages, sessionId: 'fit-fallback' })
+  const partial = hasLargeFallback.adapter.partial.get('fit-fallback')
+  assert.equal(partial.successor.model, 'b')
+  assert.ok(partial.continuationFit.members[keyOf('fake', 'c')])
+  hasLargeFallback.store.recordFailure('fake', 'b', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
+  const first = wire(hasLargeFallback, 'fit-fallback')
+  first.handlers.get('session/event')(first.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(first.followups.length, 1)
+  assert.match(first.followups[0].content[0].text, /fake\/d/)
+  assert.equal(hasLargeFallback.store.snapshot().rotation.primary.bySession['fit-fallback'].key, keyOf('fake', 'd'))
+
+  const noFittingFallback = harness(t, {
+    now: () => now,
+    members: [['fake', 'a'], ['fake', 'b'], ['fake', 'c']],
+    windows: { c: 1000 },
+    handlers: partialHandler,
+  })
+  await collect(noFittingFallback.adapter, { messages, sessionId: 'no-fit-fallback' })
+  assert.equal(noFittingFallback.adapter.partial.get('no-fit-fallback').successor.model, 'b')
+  noFittingFallback.store.recordFailure('fake', 'b', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
+  const second = wire(noFittingFallback, 'no-fit-fallback')
+  second.handlers.get('session/event')(second.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(second.followups.length, 0)
+  assert.equal(second.cont.history.at(-1).reason, 'no free member')
 })

@@ -227,8 +227,16 @@ test('real DSH: quota wall rotates before output, cooling persists on disk, stic
   assert.equal(state.body.holds[0].model, 'free1')
   assert.equal(state.body.holds[0].quota.kind, 'quota')
   assert.ok(state.body.holds[0].quota.until > state.body.holds[0].quota.since)
-  // Real disk snapshot survives JSON parse and contains the hold.
-  const raw = JSON.parse(fs.readFileSync(fuse.stateFile, 'utf8'))
+  // Real disk snapshot survives JSON parse and contains the hold. Persistence is
+  // intentionally off the response path, so let the background flush settle.
+  let raw
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      raw = JSON.parse(fs.readFileSync(fuse.stateFile, 'utf8'))
+      if (raw.quotas?.[keyOf('p1', 'free1')]) break
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
   assert.equal(raw.version, 1)
   assert.ok(raw.quotas[keyOf('p1', 'free1')])
   assert.equal(raw.quotas[keyOf('p1', 'free2')], undefined)
