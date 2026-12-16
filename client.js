@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useCallback, useMemo } = React
+    const { useState, useEffect, useCallback, useMemo, useRef } = React
 
     const ENDPOINT = (() => {
       try { return new URL('api/model-fuse', document.baseURI).pathname.replace(/\/+$/, '') }
@@ -45,6 +45,289 @@ window.__ModuleLoader__.load({
       const hours = Math.floor(minutes / 60)
       return `${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`
     }
+
+    const OFM_SUBSCRIPTIONS_URL = '/api/our-free-model/subscriptions'
+    const WORKBUDDY_USAGE_URL = '/plugins/dsh-connect-workbuddy/usage?region=cn'
+    const QUOTA_PANE_KEY = 'model-fuse-quota'
+    const MENU_STYLE_ID = 'model-fuse-quota-menu-style'
+
+    async function fetchQuotaJson(url, timeoutMs = 8000) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+      let response
+      try {
+        response = await fetch(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {}),
+        })
+      } catch (error) {
+        if (error && error.name === 'AbortError') throw new Error('读取额度超时')
+        throw new Error('无法连接本地额度接口')
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      let payload = null
+      try { payload = await response.json() } catch { payload = null }
+      if (!response.ok) {
+        if (response.status === 404) throw new Error('所需插件未安装或额度接口不可用')
+        const detail = payload && payload.error
+        throw new Error((detail && (detail.message || (typeof detail === 'string' ? detail : ''))) || `请求失败（HTTP ${response.status}）`)
+      }
+      if (payload === null) throw new Error('额度接口返回了无法解析的内容')
+      if (payload.ok === false) {
+        const detail = payload.error
+        throw new Error((detail && (detail.message || (typeof detail === 'string' ? detail : ''))) || '额度接口返回失败')
+      }
+      return payload
+    }
+
+    function providerTitle(provider, label) {
+      const names = { codex: 'Codex', claude: 'Claude', gemini: 'Gemini', deepseek: 'DeepSeek', workbuddy: 'WorkBuddy' }
+      const base = names[provider] || provider
+      return label && label !== provider ? `${base} · ${label}` : base
+    }
+
+    function normalizeOfmAccounts(payload) {
+      const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : []
+      return accounts
+        .filter(account => account && account.enabled !== false && account.provider !== 'api')
+        .map(account => {
+          const quota = account.quota && typeof account.quota === 'object' ? account.quota : {}
+          const windows = Array.isArray(quota.windows) ? quota.windows : []
+          return {
+            id: account.id,
+            provider: account.provider,
+            label: account.label || account.id,
+            quota: {
+              status: quota.status || 'unknown',
+              checkedAt: quota.checkedAt || null,
+              windows: windows
+                .filter(window => window && typeof window === 'object')
+                .map(window => ({
+                  id: window.id,
+                  name: window.name,
+                  kind: window.kind,
+                  windowSeconds: window.windowSeconds,
+                  remainingPercent: typeof window.remainingPercent === 'number' ? window.remainingPercent : null,
+                  usedPercent: typeof window.usedPercent === 'number' ? window.usedPercent : null,
+                  resetsAt: window.resetsAt || null,
+                })),
+              error: typeof quota.error === 'string' ? quota.error : (quota.error && quota.error.message ? quota.error.message : ''),
+            },
+          }
+        })
+    }
+
+    function normalizeWorkBuddy(payload) {
+      const body = payload && payload.data && typeof payload.data === 'object' ? payload.data : payload
+      let credits = body && body.credits
+      let source = 'credits'
+      if (!credits || typeof credits.total !== 'number') {
+        const rows = body && body.pool && Array.isArray(body.pool.accounts)
+          ? body.pool.accounts.filter(account => account && typeof account.credits === 'number')
+          : []
+        if (rows.length === 0) return null
+        credits = {
+          total: rows.reduce((sum, account) => sum + account.credits, 0),
+          packages: [],
+          expiringSoon: rows.reduce((sum, account) => sum + (Number(account.expiringSoon) || 0), 0),
+        }
+        source = 'pool'
+      }
+      const packages = Array.isArray(credits.packages)
+        ? credits.packages
+          .filter(pkg => pkg && typeof pkg === 'object')
+          .map(pkg => ({
+            name: pkg.packageName || pkg.name || '积分包',
+            remain: typeof pkg.remain === 'number' ? pkg.remain : null,
+            size: typeof pkg.size === 'number' ? pkg.size : null,
+            monthly: !!pkg.monthly,
+          }))
+        : []
+      return {
+        total: Number(credits.total) || 0,
+        packages,
+        expiringSoon: Number(credits.expiringSoon) || 0,
+        source,
+      }
+    }
+
+    function walletText(wallet) {
+      const currency = String(wallet.currency || 'CNY')
+      const symbol = currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : `${currency} `
+      const amount = Number(wallet.balance)
+      return Number.isFinite(amount) ? `${symbol}${amount.toFixed(2)}` : `${wallet.balance || '0'} ${currency}`
+    }
+
+    function windowLabel(window) {
+      const key = `${window.id || ''} ${window.kind || ''}`.toLowerCase()
+      if (key.includes('week')) return '每周窗口'
+      if (key.includes('five') || key.includes('5h') || key.includes('5_hour') || key.includes('5-hour')) return '5 小时窗口'
+      return window.name || window.id || '额度窗口'
+    }
+
+    function resetSuffix(resetsAt) {
+      if (!resetsAt) return ''
+      const at = Date.parse(resetsAt)
+      if (!Number.isFinite(at)) return ''
+      return at > Date.now() ? ` · ${fmtRemaining(at - Date.now())}后重置` : ' · 即将重置'
+    }
+
+    function quotaStatusMessage(quota) {
+      if (quota.status === 'error') return `额度查询失败${quota.error ? `：${quota.error}` : ''}`
+      if (quota.status === 'unknown') return '额度尚未刷新；请先到官方客户端刷新额度过一次'
+      if (quota.error) return `额度查询失败：${quota.error}`
+      return '此次查询没有返回百分比额度窗口'
+    }
+
+    async function loadDeepSeek(services) {
+      const remote = services && services.remote
+      if (!remote || !remote.account || typeof remote.account.getBalance !== 'function') {
+        return { ok: false, message: 'DSH 账号服务不可用，无法读取 DeepSeek 余额' }
+      }
+      try {
+        const info = {
+          version: typeof services.version === 'string' ? services.version : '',
+          locale: (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN',
+          timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+        }
+        const result = await remote.account.getBalance(info)
+        if (!result || !result.ok) {
+          return { ok: false, message: (result && result.error && result.error.message) || '无法读取 DeepSeek 余额' }
+        }
+        const value = result.value
+        if (!value) return { ok: true, value: { unauthenticated: true, wallets: [], bonus: [] } }
+        if (value.status !== 'ready') return { ok: false, message: 'DeepSeek 余额查询失败' }
+        const mapWallet = wallet => ({
+          currency: String(wallet.currency || 'CNY'),
+          balance: String(wallet.balance === null || wallet.balance === undefined ? '0' : wallet.balance),
+        })
+        const wallets = Array.isArray(value.value) ? value.value.filter(wallet => wallet && typeof wallet === 'object').map(mapWallet) : []
+        const bonus = Array.isArray(value.bonusWallets) ? value.bonusWallets.filter(wallet => wallet && typeof wallet === 'object').map(mapWallet) : []
+        return { ok: true, value: { unauthenticated: false, wallets, bonus } }
+      } catch (error) {
+        return { ok: false, message: `读取 DeepSeek 余额失败：${error && error.message ? error.message : '未知错误'}` }
+      }
+    }
+
+    async function loadOfm() {
+      try {
+        return { ok: true, value: normalizeOfmAccounts(await fetchQuotaJson(OFM_SUBSCRIPTIONS_URL)) }
+      } catch (error) {
+        return { ok: false, message: error && error.message ? error.message : '无法读取订阅额度' }
+      }
+    }
+
+    async function loadWorkBuddy() {
+      try {
+        const value = normalizeWorkBuddy(await fetchQuotaJson(WORKBUDDY_USAGE_URL))
+        if (!value) return { ok: false, message: 'WorkBuddy 连接器未返回积分余额' }
+        return { ok: true, value }
+      } catch (error) {
+        return { ok: false, message: error && error.message ? error.message : '无法读取 WorkBuddy 积分' }
+      }
+    }
+
+    async function loadPluginSnapshot() {
+      const results = await Promise.allSettled([
+        api('/state', { method: 'GET', headers: {} }),
+        api('/inventory', { method: 'GET', headers: {} }),
+      ])
+      return {
+        state: results[0].status === 'fulfilled' ? results[0].value : null,
+        inventory: results[1].status === 'fulfilled' ? results[1].value : null,
+      }
+    }
+
+    async function loadQuotaSnapshot(services) {
+      const results = await Promise.allSettled([
+        loadDeepSeek(services), loadOfm(), loadWorkBuddy(), loadPluginSnapshot(),
+      ])
+      const pick = (index, fallback) => results[index].status === 'fulfilled'
+        ? results[index].value
+        : (fallback || { ok: false, message: '读取额度失败' })
+      const plugin = pick(3, { state: null, inventory: null })
+      return {
+        deepseek: pick(0), ofm: pick(1), workbuddy: pick(2),
+        state: plugin.state, inventory: plugin.inventory, fetchedAt: Date.now(),
+      }
+    }
+
+    function currentModelInfo(selection, state, inventory) {
+      if (!selection || !selection.model) return null
+      const group = inventory && Array.isArray(inventory.groups)
+        ? inventory.groups.find(item => item && item.id === selection.provider)
+        : null
+      const model = group && Array.isArray(group.models)
+        ? group.models.find(item => item && item.id === selection.model)
+        : null
+      let aggregate = null
+      let actual = null
+      if (state && state.providerId === selection.provider && Array.isArray(state.aggregates)) {
+        aggregate = state.aggregates.find(item => item && item.id === selection.model) || null
+        if (aggregate && aggregate.active) {
+          const activeGroup = inventory && Array.isArray(inventory.groups)
+            ? inventory.groups.find(item => item && item.id === aggregate.active.provider)
+            : null
+          const activeModel = activeGroup && Array.isArray(activeGroup.models)
+            ? activeGroup.models.find(item => item && item.id === aggregate.active.model)
+            : null
+          actual = {
+            provider: aggregate.active.provider,
+            model: aggregate.active.model,
+            providerName: activeGroup ? activeGroup.name : aggregate.active.provider,
+            modelName: activeModel ? activeModel.name : aggregate.active.model,
+          }
+        }
+      }
+      return {
+        provider: selection.provider || '',
+        model: selection.model,
+        providerName: group ? group.name : (selection.provider || '未知来源'),
+        modelName: model ? model.name : selection.model,
+        aggregate,
+        actual,
+      }
+    }
+
+    const MENU_CSS = `
+      .mfq-entry { appearance:none; width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; border:0; border-top:1px solid var(--dsw-alias-border-l1); background:transparent; color:var(--dsw-alias-label-primary); cursor:pointer; font:inherit; font-size:13px; line-height:1.4; padding:10px 12px; text-align:left; }
+      .mfq-entry:hover { background:var(--dsw-alias-bg-layer-2); }
+      .mfq-entry:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:-2px; }
+      .mfq-entry:disabled { opacity:.5; cursor:default; }
+      .mfq-chevron { color:var(--dsw-alias-label-secondary); font-size:16px; line-height:1; }
+      .mfq-pane { display:flex; flex-direction:column; gap:12px; padding:12px; box-sizing:border-box; color:var(--dsw-alias-label-primary); font-size:12.5px; line-height:1.5; min-width:0; }
+      .mfq-pane *, .mfq-pane *::before, .mfq-pane *::after { box-sizing:border-box; }
+      .mfq-head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; }
+      .mfq-title { font-size:14px; font-weight:650; }
+      .mfq-sub { color:var(--dsw-alias-label-secondary); font-size:11.5px; margin-top:2px; }
+      .mfq-refresh { flex:none; appearance:none; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); border-radius:6px; padding:3px 8px; font:inherit; font-size:11px; cursor:pointer; }
+      .mfq-refresh:hover { background:var(--dsw-alias-bg-layer-2); }
+      .mfq-refresh:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .mfq-refresh:disabled { opacity:.6; cursor:default; }
+      .mfq-section { display:flex; flex-direction:column; gap:7px; min-width:0; }
+      .mfq-section + .mfq-section { border-top:1px solid var(--dsw-alias-border-l1); padding-top:11px; }
+      .mfq-current { padding:9px 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:8px; background:var(--dsw-alias-bg-layer-1); gap:2px; }
+      .mfq-kicker { color:var(--dsw-alias-label-secondary); font-size:11px; letter-spacing:.02em; }
+      .mfq-current-name { font-size:13.5px; font-weight:650; overflow-wrap:anywhere; }
+      .mfq-current-meta { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfq-current-actual { font-size:11.5px; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+      .mfq-section-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+      .mfq-section-title { font-size:12.5px; font-weight:650; }
+      .mfq-badge { flex:none; color:var(--dsw-alias-label-secondary); background:var(--dsw-alias-bg-layer-2); font-size:10.5px; border-radius:999px; padding:1px 6px; }
+      .mfq-rows { display:flex; flex-direction:column; gap:5px; min-width:0; }
+      .mfq-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; min-width:0; }
+      .mfq-row-label { min-width:0; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+      .mfq-row-value { flex:none; font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
+      .mfq-account { display:flex; flex-direction:column; gap:4px; min-width:0; }
+      .mfq-account + .mfq-account { margin-top:7px; padding-top:7px; border-top:1px dashed var(--dsw-alias-border-l1); }
+      .mfq-account-name { font-weight:600; font-size:12px; overflow-wrap:anywhere; }
+      .mfq-muted { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfq-note { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.55; background:var(--dsw-alias-bg-layer-1); border-radius:6px; padding:6px 8px; overflow-wrap:anywhere; }
+      .mfq-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
+    `
 
     const CSS = `
       .mf-root { color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.55; max-width: 900px; padding: 4px 0 28px; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box; }
@@ -115,6 +398,185 @@ window.__ModuleLoader__.load({
 
     function Badge({ tone = 'neutral', children }) {
       return h('span', { className: `mf-badge mf-badge-${tone}` }, children)
+    }
+
+    function installMenuStyles() {
+      if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+        return () => {}
+      }
+      if (typeof document.getElementById === 'function' && document.getElementById(MENU_STYLE_ID)) {
+        return () => {}
+      }
+      const node = document.createElement('style')
+      node.id = MENU_STYLE_ID
+      node.textContent = MENU_CSS
+      document.head.appendChild(node)
+      return () => {
+        if (node.parentNode && typeof node.parentNode.removeChild === 'function') node.parentNode.removeChild(node)
+      }
+    }
+
+    function ModelQuotaEntry(props) {
+      const open = typeof props.openPane === 'function' ? props.openPane : null
+      return h('button', {
+        type: 'button',
+        className: 'mfq-entry',
+        role: 'menuitem',
+        'data-model-menu-pane': QUOTA_PANE_KEY,
+        'aria-haspopup': 'dialog',
+        'aria-label': '模型与剩余额度',
+        disabled: !open,
+        onClick: () => { if (open) open({ key: QUOTA_PANE_KEY, title: '模型与剩余额度' }) },
+      },
+      h('span', null, '模型与剩余额度'),
+      h('span', { className: 'mfq-chevron', 'aria-hidden': 'true' }, '›'))
+    }
+
+    function ModelQuotaPane(props) {
+      const services = props.services || {}
+      const [snapshot, setSnapshot] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const alive = useRef(true)
+
+      const load = useCallback(async () => {
+        setLoading(true)
+        try {
+          const next = await loadQuotaSnapshot(services)
+          if (alive.current) {
+            setSnapshot(next)
+            setError('')
+          }
+        } catch (loadError) {
+          if (alive.current) setError(loadError && loadError.message ? loadError.message : '读取额度失败')
+        } finally {
+          if (alive.current) setLoading(false)
+        }
+      }, [services])
+
+      useEffect(() => {
+        alive.current = true
+        void load()
+        return () => { alive.current = false }
+      }, [load])
+
+      let selection = null
+      try {
+        if (typeof props.useProjection === 'function') {
+          const projected = props.useProjection('modelSelection')
+          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
+        }
+      } catch { selection = null }
+
+      const info = currentModelInfo(selection, snapshot && snapshot.state, snapshot && snapshot.inventory)
+      const ds = snapshot ? snapshot.deepseek : null
+      const ofm = snapshot ? snapshot.ofm : null
+      const wb = snapshot ? snapshot.workbuddy : null
+
+      const renderDeepSeek = () => {
+        if (!ds) return h('div', { className: 'mfq-muted' }, '正在读取 DeepSeek 余额…')
+        if (!ds.ok) return h('div', { className: 'mfq-muted' }, ds.message)
+        if (ds.value.unauthenticated) return h('div', { className: 'mfq-muted' }, '未登录 DeepSeek 账号，暂无余额可显示。')
+        const rows = []
+        ds.value.wallets.forEach((wallet, index) => rows.push(h('div', { className: 'mfq-row', key: `wallet-${index}` },
+          h('span', { className: 'mfq-row-label' }, '充值余额'),
+          h('span', { className: 'mfq-row-value' }, walletText(wallet)))))
+        ds.value.bonus.forEach((wallet, index) => rows.push(h('div', { className: 'mfq-row', key: `bonus-${index}` },
+          h('span', { className: 'mfq-row-label' }, '赠金'),
+          h('span', { className: 'mfq-row-value' }, walletText(wallet)))))
+        if (rows.length === 0) return h('div', { className: 'mfq-muted' }, '账号未返回余额钱包。')
+        return h('div', { className: 'mfq-rows' }, rows)
+      }
+
+      const renderOfm = () => {
+        if (!ofm) return h('div', { className: 'mfq-muted' }, '正在读取订阅额度…')
+        if (!ofm.ok) return h('div', { className: 'mfq-muted' }, ofm.message)
+        if (ofm.value.length === 0) return h('div', { className: 'mfq-muted' }, '未配置 Codex / Claude / Gemini 订阅账号。')
+        return ofm.value.map(account => {
+          const rows = account.quota.windows.map((window, index) => {
+            const pct = typeof window.remainingPercent === 'number'
+              ? window.remainingPercent
+              : (typeof window.usedPercent === 'number' ? Math.max(0, 100 - window.usedPercent) : null)
+            return h('div', { className: 'mfq-row', key: `${account.id}-${window.id || index}` },
+              h('span', { className: 'mfq-row-label' }, `${windowLabel(window)}${resetSuffix(window.resetsAt)}`),
+              h('span', { className: 'mfq-row-value' }, pct === null ? '—' : `${Math.round(pct)}%`))
+          })
+          return h('div', { className: 'mfq-account', key: account.id },
+            h('div', { className: 'mfq-account-name' }, providerTitle(account.provider, account.label)),
+            rows.length > 0
+              ? h('div', { className: 'mfq-rows' }, rows)
+              : h('div', { className: 'mfq-muted' }, quotaStatusMessage(account.quota)))
+        })
+      }
+
+      const renderWorkBuddy = () => {
+        if (!wb) return h('div', { className: 'mfq-muted' }, '正在读取 WorkBuddy 积分…')
+        if (!wb.ok) return h('div', { className: 'mfq-muted' }, wb.message)
+        const rows = [
+          h('div', { className: 'mfq-row', key: 'total' },
+            h('span', { className: 'mfq-row-label' }, '可用积分'),
+            h('span', { className: 'mfq-row-value' }, String(wb.value.total))),
+        ]
+        if (wb.value.expiringSoon > 0) {
+          rows.push(h('div', { className: 'mfq-row', key: 'expiring' },
+            h('span', { className: 'mfq-row-label' }, '即将过期积分'),
+            h('span', { className: 'mfq-row-value' }, String(wb.value.expiringSoon))))
+        }
+        wb.value.packages.slice(0, 4).forEach((pkg, index) => {
+          const amount = pkg.remain !== null ? (pkg.size !== null ? `${pkg.remain} / ${pkg.size}` : String(pkg.remain)) : '—'
+          rows.push(h('div', { className: 'mfq-row', key: `pkg-${index}` },
+            h('span', { className: 'mfq-row-label' }, `积分包 · ${pkg.name}${pkg.monthly ? '（月度）' : ''}`),
+            h('span', { className: 'mfq-row-value' }, amount)))
+        })
+        if (wb.value.packages.length > 4) {
+          rows.push(h('div', { className: 'mfq-muted', key: 'more' }, `另有 ${wb.value.packages.length - 4} 个积分包未列出。`))
+        }
+        if (wb.value.source === 'pool') {
+          rows.push(h('div', { className: 'mfq-muted', key: 'pool' }, '积分来自账号池余额汇总。'))
+        }
+        return h('div', { className: 'mfq-rows' }, rows)
+      }
+
+      return h('div', { className: 'mfq-pane', role: 'group', 'aria-label': '模型与剩余额度' },
+        h('div', { className: 'mfq-head' },
+          h('div', null,
+            h('div', { className: 'mfq-title' }, '模型与剩余额度'),
+            h('div', { className: 'mfq-sub' }, '当前会话模型与各账号额度概览')),
+          h('button', {
+            type: 'button',
+            className: 'mfq-refresh',
+            autoFocus: true,
+            disabled: loading,
+            'aria-label': '刷新额度',
+            onClick: () => { void load() },
+          }, loading ? '读取中…' : '刷新')),
+        error ? h('div', { className: 'mfq-error', role: 'alert' }, error) : null,
+        h('div', { className: 'mfq-section mfq-current' },
+          h('div', { className: 'mfq-kicker' }, '当前会话模型'),
+          info
+            ? h(React.Fragment, null,
+              h('div', { className: 'mfq-current-name' }, info.modelName),
+              h('div', { className: 'mfq-current-meta' }, info.providerName),
+              info.actual
+                ? h('div', { className: 'mfq-current-actual' }, `实际成员：${info.actual.modelName} · ${info.actual.providerName}`)
+                : null)
+            : h('div', { className: 'mfq-muted' }, '暂未读取到当前会话模型。')),
+        h('div', { className: 'mfq-section' },
+          h('div', { className: 'mfq-section-head' },
+            h('span', { className: 'mfq-section-title' }, 'DeepSeek 账号'),
+            h('span', { className: 'mfq-badge' }, '余额')),
+          renderDeepSeek()),
+        h('div', { className: 'mfq-section' },
+          h('div', { className: 'mfq-section-head' },
+            h('span', { className: 'mfq-section-title' }, '订阅账号'),
+            h('span', { className: 'mfq-badge' }, '窗口百分比')),
+          renderOfm()),
+        h('div', { className: 'mfq-section' },
+          h('div', { className: 'mfq-section-head' },
+            h('span', { className: 'mfq-section-title' }, 'WorkBuddy'),
+            h('span', { className: 'mfq-badge' }, '积分')),
+          renderWorkBuddy(),
+          h('div', { className: 'mfq-note' }, 'hy4-flash-free 的 24 小时免费额度由 WorkBuddy 官方客户端管理；本机连接器目前只返回积分，不返回该额度的剩余百分比。')))
     }
 
     function ErrorBoundary(props) {
@@ -463,13 +925,49 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
+      __test: {
+        normalizeOfmAccounts, normalizeWorkBuddy, currentModelInfo, loadQuotaSnapshot, loadDeepSeek,
+        windowLabel, quotaStatusMessage, providerTitle, walletText,
+      },
       apply(ctx) {
+        const services = { remote: null, version: '' }
+        try {
+          const boot = typeof window !== 'undefined' && window.__DSH_BOOT__
+          if (boot && typeof boot.version === 'string') services.version = boot.version
+        } catch {}
+        try {
+          const remote = typeof ctx.get === 'function' ? ctx.get('remote') : ctx.remote
+          if (remote) services.remote = remote
+        } catch {}
+        try {
+          if (!services.remote && typeof ctx.inject === 'function') {
+            ctx.inject(['remote', 'remote.account'], scope => {
+              services.remote = scope && scope.remote ? scope.remote : null
+            })
+          }
+        } catch {}
+        try {
+          if (typeof ctx.effect === 'function') ctx.effect(() => installMenuStyles(), 'model-fuse: quota menu styles')
+          else installMenuStyles()
+        } catch { installMenuStyles() }
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'model-fuse',
           order: 37,
           label: () => 'Model Fuse',
         }, props => h(ErrorBoundary, null, h(Page, props))))
+        try {
+          ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+            name: 'conversation.input.model.options',
+            id: 'model-fuse-quota',
+          }, props => h(ModelQuotaEntry, props)))
+          ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
+            name: 'conversation.input.model.pane',
+            key: QUOTA_PANE_KEY,
+          }, props => h(ErrorBoundary, null, h(ModelQuotaPane, { ...props, services }))))
+        } catch (error) {
+          if (typeof console !== 'undefined' && console.warn) console.warn('[model-fuse] quota menu unavailable:', error)
+        }
       },
     }
   },

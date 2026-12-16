@@ -9,7 +9,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { PROVIDER_ID, PROVIDER_NAME, parseKey, sanitizeMessage } from './lib/protocol.js'
+import { PROVIDER_ID, PROVIDER_NAME, normalizeProviderName, parseKey, sanitizeMessage } from './lib/protocol.js'
 import { FuseStore } from './lib/store.js'
 import { FuseLlmAdapter } from './lib/adapter.js'
 import { presentCatalog } from './lib/catalog.js'
@@ -61,7 +61,7 @@ function installCatalogFilter(controller, adapter) {
   const wrapped = async function catalogFused(...args) {
     const full = await original.apply(target, args)
     if (full === null || typeof full !== 'object' || !Array.isArray(full.groups)) return full
-    return presentCatalog(full, adapter.deps.store.snapshot(), () => null)
+    return presentCatalog(full, adapter.deps.store.snapshot(), () => null, adapter.deps.providerName)
   }
   // Cordis returns a traced per-reader proxy. Assigning to the proxy would
   // shadow the method only for this reader; write the service's actual target
@@ -101,6 +101,7 @@ export function apply(ctx, config = {}) {
   const adapter = new FuseLlmAdapter({
     store, logger,
     timeouts,
+    providerName: normalizeProviderName(config.providerName, PROVIDER_NAME),
     contextSafetyRatio: positiveNumber(config.contextSafetyRatio, 0.9),
     llm: {
       stream: options => ctx.llm.stream(options),
@@ -185,6 +186,7 @@ export function apply(ctx, config = {}) {
     return {
       revision: state.revision, hidden: [...state.hidden], aggregates: modelRows, holds: held,
       config: {
+        providerName: adapter.deps.providerName,
         cooldownMs: store.cooldownMs, rateLimitCooldownMs: store.rateLimitCooldownMs,
         riskCooldownMs: store.riskCooldownMs, authCooldownMs: store.authCooldownMs,
         unavailableCooldownMs: store.unavailableCooldownMs, timeoutCooldownMs: store.timeoutCooldownMs,

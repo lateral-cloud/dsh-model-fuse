@@ -21,7 +21,7 @@ const hostRuntime = { skip: !haveDsh && 'requires installed DSH Host modules und
 const req = haveDsh ? createRequire(anchor) : null
 const loadHost = async name => import(pathToFileURL(req.resolve(name)).href)
 
-async function boot(t, providers, handlers = {}, stateDir = null) {
+async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
   const { Context, Service } = await loadHost('@deepseek-ai/cordis')
   const { LlmRuntime, LlmAdapter } = await loadHost('@deepseek-ai/dsh-llm')
   const { ModelController } = await loadHost('@deepseek-ai/dsh-api-settings-controller')
@@ -91,7 +91,7 @@ async function boot(t, providers, handlers = {}, stateDir = null) {
     }
     root.llm.registerAdapter([provider], new FakeAdapter())
   }
-  const fiber = await root.plugin(modelFuse, { cooldownMinutes: 30, rateLimitCooldownSeconds: 60 })
+  const fiber = await root.plugin(modelFuse, { cooldownMinutes: 30, rateLimitCooldownSeconds: 60, ...config })
   mounted = fiber
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.ok(route, 'Host plugin must register its authenticated webServer route')
@@ -342,4 +342,22 @@ test('real DSH: management API rejects invalid aggregate input with structured e
   assert.equal((await fuse.call('POST', '/aggregates/delete', { id: 'missing' })).status, 404)
   assert.equal((await fuse.call('GET', '/unknown')).status, 404)
   assert.equal(fuse.stateFile.startsWith(fuse.temp), true)
+})
+
+test('real DSH: configured providerName is used by the native model catalog', hostRuntime, async t => {
+  const fuse = await boot(t, {
+    'our-free-model': [{ id: 'free-a', name: 'Free A', context: 131072 }],
+  }, {}, null, { providerName: '  模型聚合  ' })
+  const created = await fuse.call('POST', '/aggregates', { aggregate: {
+    name: 'Main Pool',
+    members: [{ provider: 'our-free-model', model: 'free-a' }],
+  } })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const catalog = await fuse.nativeCatalog()
+  const group = catalog.groups.find(item => item.id === PROVIDER_ID)
+  assert.ok(group)
+  assert.equal(group.name, '模型聚合')
+  const state = await fuse.call('GET', '/state')
+  assert.equal(state.status, 200)
+  assert.equal(state.body.config.providerName, '模型聚合')
 })

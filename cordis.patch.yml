@@ -2,6 +2,7 @@
     - id: model-fuse
       name: dsh-model-fuse
       config:
+        providerName: Model Fuse
         cooldownMinutes: 30
         rateLimitCooldownSeconds: 60
         riskCooldownMinutes: 60

@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-fuse",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Hide selected chat models and combine others into ordered, failure-aware failover models with context-aware routing, session spreading and automatic continuation.",
@@ -20,6 +20,7 @@
     "locale",
     "docs",
     "icon.svg",
+    "LICENSE",
     "README.md"
   ],
   "scripts": {
