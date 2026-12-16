@@ -71,9 +71,11 @@ function loadClient() {
     useMemo: fn => fn(),
     useRef: value => ({ current: value }),
   }
+  const Menu = function DshMenu(props) { return React.createElement('dsh-menu', props) }
   const exported = definition.factory(name => {
-    assert.equal(name, 'react')
-    return React
+    if (name === 'react') return React
+    if (name === '@deepseek-ai/dsh-client-ui-primitives/client') return { Menu }
+    assert.fail(`unexpected shared module: ${name}`)
   })
   return { exported, React, document, styles, sandbox }
 }
@@ -172,6 +174,18 @@ test('aggregate selector menu contains only 无聚合 and enabled aggregate name
   ])
   assert.equal(options.some(option => /（|\(|成员|最近实际使用|原生模型/.test(option.label)), false)
   assert.equal(options.every(option => Object.keys(option).sort().join(',') === 'label,value'), true)
+
+  const items = t.aggregateMenuItems({
+    aggregates: [
+      { id: 'main', name: '主力模型池', enabled: true, members: [{ process: 'a' }] },
+      { id: 'off', name: '停用池', enabled: false, members: [{ process: 'd' }] },
+    ],
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(items)), [
+    { id: t.NO_AGGREGATE_ITEM, label: '无聚合' },
+    { id: 'main', label: '主力模型池' },
+  ])
+  assert.equal(t.NO_AGGREGATE_ITEM, '__none__')
 })
 
 test('session model requests post only to the session endpoint and carry reasoning effort', async () => {

@@ -7,6 +7,9 @@ window.__ModuleLoader__.load({
   id: 'dsh-model-fuse',
   factory(require) {
     const React = require('react')
+    let sharedMenu = null
+    try { sharedMenu = require('@deepseek-ai/dsh-client-ui-primitives/client') } catch { sharedMenu = null }
+    const Menu = sharedMenu && typeof sharedMenu.Menu === 'function' ? sharedMenu.Menu : null
     const h = React.createElement
     const { useState, useEffect, useCallback, useMemo, useRef } = React
 
@@ -612,12 +615,17 @@ window.__ModuleLoader__.load({
       .mfig-btn:disabled { opacity:.55; cursor:default; }
       .mfig-btn-primary { border-color:transparent; background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-on-brand,#fff); }
       .mfig-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
-      .mfagg-control { display:inline-flex; align-items:center; gap:4px; min-width:0; flex:0 1 auto; }
-      .mfagg-chip { min-width:0; max-width:170px; height:28px; box-sizing:border-box; border:1px solid transparent; border-radius:6px; padding:0 4px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:20px; cursor:pointer; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
-      .mfagg-chip:hover { background:var(--dsw-alias-bg-layer-2); }
-      .mfagg-chip:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
-      .mfagg-chip:disabled { opacity:.55; cursor:default; }
-      .mfagg-chip[aria-invalid="true"] { border-color:var(--dsw-alias-state-error-primary); }
+      .mfagg-control { min-width:0; flex:0 1 auto; }
+      .mfagg-chip { display:inline-flex; align-items:center; gap:4px; min-width:0; max-width:min(260px,40vw); height:28px; box-sizing:border-box; border:none; border-radius:var(--dsw-radius-sm,6px); padding:0 4px 0 8px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:13px; line-height:20px; font-weight:400; cursor:pointer; }
+      .mfagg-chip:hover { background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2)); }
+      .mfagg-chip:focus-visible { outline:none; box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary))); }
+      .mfagg-chip:disabled { color:var(--dsw-alias-label-dimmed); cursor:default; }
+      .mfagg-chip[aria-invalid="true"] { color:var(--dsw-alias-state-error-primary); }
+      .mfagg-chip-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .mfagg-chevron { flex:0 0 auto; color:var(--dsw-alias-label-caption); transition:transform 120ms ease; }
+      .mfagg-chip[aria-expanded="true"] .mfagg-chevron { transform:rotate(180deg); }
+      .mfagg-menu-error { margin:3px 4px 4px; padding:6px 8px; border-radius:var(--dsw-radius-md,8px); background:var(--dsw-alias-interactive-bg-hover-danger); color:var(--dsw-alias-state-error-primary); font-size:11px; line-height:16px; overflow-wrap:anywhere; white-space:normal; user-select:text; }
+      .mfagg-native { min-width:0; max-width:180px; height:28px; border:1px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm,6px); padding:0 6px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; }
       .mfagg-error { color:var(--dsw-alias-state-error-primary); font-size:12px; font-weight:650; cursor:help; }
     `
 
@@ -980,6 +988,13 @@ window.__ModuleLoader__.load({
         ...enabledAggregatesOf(state).map(row => ({ value: row.id, label: row.name || row.id })),
       ]
     }
+    const NO_AGGREGATE_ITEM = '__none__'
+    function aggregateMenuItems(state) {
+      return aggregateMenuOptions(state).map(option => ({
+        id: option.value || NO_AGGREGATE_ITEM,
+        label: option.label,
+      }))
+    }
 
     /**
      * Independent, per-session aggregate mode selector. It lives in the
@@ -1001,6 +1016,7 @@ window.__ModuleLoader__.load({
       const [snap, setSnap] = useState({ state: null, inventory: null })
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [open, setOpen] = useState(false)
       const alive = useRef(true)
 
       const refresh = useCallback(async () => {
@@ -1047,9 +1063,10 @@ window.__ModuleLoader__.load({
       const current = aggregates.find(row => row.id === selectedAggregateId) || null
       if (aggregates.length === 0 && !current) return null
       const menuOptions = aggregateMenuOptions(state)
+      const menuItems = aggregateMenuItems(state)
+      const selectedItemId = current ? current.id : NO_AGGREGATE_ITEM
 
-      const onChange = async event => {
-        const nextId = event.target.value
+      const changeTo = async nextId => {
         if (busy) return
         setError('')
         let target = null
@@ -1084,17 +1101,62 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('span', { className: 'mfagg-control' },
-        h('select', {
-          className: 'mfagg-chip',
-          'aria-label': '选择本次会话使用的聚合模型',
-          'aria-invalid': error ? 'true' : undefined,
-          title: error || '选择本次会话使用的聚合模型',
-          value: current ? current.id : '',
-          disabled: busy || aggregates.length === 0,
-          onChange: event => { void onChange(event) },
-        },
-          menuOptions.map(option => h('option', { key: option.value || '__none', value: option.value }, option.label))),
+      const label = current ? (current.name || current.id) : '无聚合'
+      const trigger = h('button', {
+        type: 'button',
+        className: 'mfagg-chip',
+        'aria-label': '选择本次会话使用的聚合模型',
+        'aria-haspopup': 'menu',
+        'aria-expanded': open ? 'true' : 'false',
+        'aria-invalid': error ? 'true' : undefined,
+        title: error || '选择本次会话使用的聚合模型',
+        disabled: busy || aggregates.length === 0,
+        onClick: () => { setOpen(value => !value) },
+      },
+        h('span', { className: 'mfagg-chip-label' }, label),
+        h('svg', {
+          className: 'mfagg-chevron', 'aria-hidden': 'true', viewBox: '0 0 16 16',
+          width: 12, height: 12, focusable: 'false',
+        }, h('path', {
+          d: 'M3.5 6l4.5 4.5L12.5 6', fill: 'none', stroke: 'currentColor',
+          strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+        })))
+
+      if (Menu) {
+        return h(React.Fragment, null,
+          h(Menu, {
+            open,
+            anchor: trigger,
+            items: menuItems,
+            selectedId: selectedItemId,
+            onSelect: id => {
+              setOpen(false)
+              void changeTo(id === NO_AGGREGATE_ITEM ? '' : id)
+            },
+            onClose: () => { setOpen(false) },
+            align: 'end',
+            side: 'top',
+            portal: true,
+            className: 'mfagg-control',
+            listClassName: 'mfagg-menu',
+          }, error ? h('div', { className: 'mfagg-menu-error', role: 'alert' }, error) : null),
+          error && !open ? h('span', {
+            className: 'mfagg-error', role: 'alert', title: error,
+            'aria-label': `切换模型失败：${error}`,
+          }, '!') : null)
+      }
+
+      return h(React.Fragment, null,
+        h('span', { className: 'mfagg-control' },
+          h('select', {
+            className: 'mfagg-native',
+            'aria-label': '选择本次会话使用的聚合模型',
+            'aria-invalid': error ? 'true' : undefined,
+            title: error || '选择本次会话使用的聚合模型',
+            value: current ? current.id : '',
+            disabled: busy || aggregates.length === 0,
+            onChange: event => { void changeTo(event.target.value) },
+          }, menuOptions.map(option => h('option', { key: option.value || NO_AGGREGATE_ITEM, value: option.value }, option.label)))),
         error ? h('span', { className: 'mfagg-error', role: 'alert', title: error, 'aria-label': `切换模型失败：${error}` }, '!') : null)
     }
 
@@ -1453,7 +1515,7 @@ window.__ModuleLoader__.load({
         migrateSessionDirectory, wrapDirectory, selectDirectoryViaSession, patchDirectoryFor, disposeDirectoryPatch,
         attachModelDirectories, ensureCatalogForState, refreshSharedModelCatalog, catalogHasFakeModels,
         ensureAggregateCatalogForSelection, healSessionCatalog,
-        enabledAggregatesOf, aggregateMenuOptions,
+        enabledAggregatesOf, aggregateMenuOptions, aggregateMenuItems, NO_AGGREGATE_ITEM,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel, effortOptionsFor,
         directoryView, updateDirectoryFilterState,
       },
