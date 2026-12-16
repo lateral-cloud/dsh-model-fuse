@@ -35,7 +35,7 @@ function harness(t, {
   const calls = []
   const llm = {
     stream(options) {
-      calls.push({ provider: options.provider, model: options.model, messages: options.messages })
+      calls.push({ provider: options.provider, model: options.model, messages: options.messages, reasoningEffort: options.reasoningEffort })
       return (async function* () {
         let chunks = typeof handlers[options.model] === 'function' ? handlers[options.model](options) : handlers[options.model] ?? []
         if (chunks && typeof chunks.then === 'function') chunks = await chunks
@@ -1122,4 +1122,81 @@ test('continuation fallback still checks context fitness after the preferred suc
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(second.followups.length, 0)
   assert.equal(second.cont.history.at(-1).reason, 'no free member')
+})
+
+test('member effort overrides are validated, persisted, pruned with membership and scoped per session and member', async t => {
+  const reasoningA = {
+    defaultEffort: 'medium',
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+  }
+  const reasoningB = {
+    defaultEffort: 'low',
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+  }
+  const infos = (_provider, model) => ({ reasoning: model === 'a' ? reasoningA : reasoningB })
+  const file = tempFile(t)
+  const h = harness(t, {
+    file, infos,
+    handlers: {
+      a: [{ type: 'text-delta', text: 'from a' }, { type: 'finish', reason: { kind: 'stop' } }],
+      b: [{ type: 'text-delta', text: 'from b' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+
+  assert.throws(() => h.store.setMemberEffort('', { provider: 'fake', model: 'a' }, 'high'), { code: 'INVALID_SESSION' })
+  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'missing' }, 'high'), { code: 'MEMBER_NOT_FOUND' })
+  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, '   '), { code: 'INVALID_EFFORT' })
+  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 123), { code: 'INVALID_EFFORT' })
+
+  h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
+  h.store.setMemberEffort('s1', { provider: 'fake', model: 'b' }, 'high')
+  assert.equal(h.store.memberEffort('s1', 'fake', 'a'), 'high')
+  assert.equal(h.store.memberEffort('other', 'fake', 'a'), null)
+  await h.store.flush()
+  const reloaded = new FuseStore({ file, logger: { warn() {}, info() {} } })
+  assert.equal(reloaded.memberEffort('s1', 'fake', 'b'), 'high')
+
+  // Session s1 pins to a; s2 spreads to b. Neither session sees the other's override.
+  await collect(h.adapter, { messages: [{ role: 'user', content: 'one' }], sessionId: 's1' })
+  await collect(h.adapter, { messages: [{ role: 'user', content: 'two' }], sessionId: 's2' })
+  assert.equal(h.calls[0].model, 'a')
+  assert.equal(h.calls[0].reasoningEffort, 'high')
+  assert.equal(h.calls[1].model, 'b')
+  assert.equal(h.calls[1].reasoningEffort, undefined)
+
+  // Overrides belong to a member key: failover to b in s1 applies b's own override.
+  const failover = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    infos,
+    handlers: {
+      a: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } }],
+      b: [{ type: 'text-delta', text: 'from b' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  failover.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
+  failover.store.setMemberEffort('s1', { provider: 'fake', model: 'b' }, 'high')
+  await collect(failover.adapter, { messages: [{ role: 'user', content: 'fail over' }], sessionId: 's1' })
+  assert.deepEqual(failover.calls.map(call => [call.model, call.reasoningEffort]), [['a', 'high'], ['b', 'high']])
+
+  // Clearing the override returns to the member's own default; unsupported stored ids are ignored by the adapter.
+  const single = harness(t, {
+    members: [['fake', 'a']], infos,
+    handlers: { a: [{ type: 'text-delta', text: 'ok' }, { type: 'finish', reason: { kind: 'stop' } }] },
+  })
+  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
+  await collect(single.adapter, { messages: [{ role: 'user', content: 'with override' }], sessionId: 's1' })
+  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, null)
+  await collect(single.adapter, { messages: [{ role: 'user', content: 'cleared' }], sessionId: 's1' })
+  assert.equal(single.calls[0].reasoningEffort, 'high')
+  assert.equal(single.calls[1].reasoningEffort, undefined)
+  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'unsupported')
+  await collect(single.adapter, { messages: [{ role: 'user', content: 'unsupported' }], sessionId: 's1' })
+  assert.equal(single.calls[2].reasoningEffort, undefined)
+
+  // Removing a member or aggregate removes its now-orphaned overrides.
+  h.store.saveAggregate({ id: 'primary', name: 'primary', members: [{ provider: 'fake', model: 'a' }] })
+  assert.equal(h.store.memberEffort('s1', 'fake', 'a'), 'high')
+  assert.equal(h.store.memberEffort('s1', 'fake', 'b'), null)
+  h.store.deleteAggregate('primary')
+  assert.equal(h.store.snapshot().memberEfforts.length, 0)
 })

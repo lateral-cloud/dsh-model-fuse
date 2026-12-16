@@ -292,11 +292,33 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function effortName(reasoning, id) {
+      if (!reasoning || !Array.isArray(reasoning.efforts) || typeof id !== 'string') return null
+      const row = reasoning.efforts.find(item => item && item.id === id)
+      return row ? (row.name || row.id) : null
+    }
+
+    function effortSummary(reasoning, selectedEffort) {
+      if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return ''
+      const selectedLabel = selectedEffort ? effortName(reasoning, selectedEffort) : null
+      if (selectedLabel) return `思考强度：${selectedLabel}（本会话）`
+      const defaultLabel = reasoning.defaultEffort ? effortName(reasoning, reasoning.defaultEffort) : null
+      return defaultLabel ? `思考强度：${defaultLabel}（模型默认）` : '思考强度：模型默认'
+    }
+
+    function previewNextOf(preview, selection) {
+      if (!preview || !selection || selection.provider !== 'model-fuse' || !Array.isArray(preview.aggregates)) return null
+      const row = preview.aggregates.find(item => item && item.id === selection.model)
+      return row && row.next ? row.next : null
+    }
+
     const MENU_CSS = `
       .mfq-entry { appearance:none; width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; border:0; border-top:1px solid var(--dsw-alias-border-l1); background:transparent; color:var(--dsw-alias-label-primary); cursor:pointer; font:inherit; font-size:13px; line-height:1.4; padding:10px 12px; text-align:left; }
       .mfq-entry:hover { background:var(--dsw-alias-bg-layer-2); }
       .mfq-entry:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:-2px; }
       .mfq-entry:disabled { opacity:.5; cursor:default; }
+      .mfq-entry-main { display:flex; flex-direction:column; gap:1px; min-width:0; }
+      .mfq-entry-hint { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.35; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .mfq-chevron { color:var(--dsw-alias-label-secondary); font-size:16px; line-height:1; }
       .mfq-pane { display:flex; flex-direction:column; gap:12px; padding:12px; box-sizing:border-box; color:var(--dsw-alias-label-primary); font-size:12.5px; line-height:1.5; min-width:0; }
       .mfq-pane *, .mfq-pane *::before, .mfq-pane *::after { box-sizing:border-box; }
@@ -327,6 +349,13 @@ window.__ModuleLoader__.load({
       .mfq-muted { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
       .mfq-note { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.55; background:var(--dsw-alias-bg-layer-1); border-radius:6px; padding:6px 8px; overflow-wrap:anywhere; }
       .mfq-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfq-effort { display:flex; flex-direction:column; gap:6px; }
+      .mfq-effort-buttons { display:flex; flex-wrap:wrap; gap:5px; }
+      .mfq-effort-btn { appearance:none; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); border-radius:999px; padding:3px 9px; font:inherit; font-size:11.5px; cursor:pointer; }
+      .mfq-effort-btn:hover { background:var(--dsw-alias-bg-layer-2); }
+      .mfq-effort-btn:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .mfq-effort-btn.is-active { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); font-weight:650; }
+      .mfq-effort-btn:disabled { opacity:.55; cursor:default; }
       .mfig-dock { width:100%; box-sizing:border-box; margin:0 0 6px; padding:8px 10px; border:1px solid var(--dsw-alias-state-warn-primary,#b7791f); border-radius:10px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.5; display:flex; flex-direction:column; gap:6px; }
       .mfig-dock[data-tone="info"] { border-color:var(--dsw-alias-border-l2); color:var(--dsw-alias-label-secondary); }
       .mfig-title { font-weight:650; }
@@ -430,6 +459,31 @@ window.__ModuleLoader__.load({
 
     function ModelQuotaEntry(props) {
       const open = typeof props.openPane === 'function' ? props.openPane : null
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+      const [preview, setPreview] = useState(null)
+      const alive = useRef(true)
+      let selection = null
+      try {
+        if (typeof props.useProjection === 'function') {
+          const projected = props.useProjection('modelSelection')
+          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
+        }
+      } catch { selection = null }
+      const modelId = selection && typeof selection.model === 'string' ? selection.model : ''
+      const loadPreview = useCallback(async () => {
+        if (!sessionId) return
+        try {
+          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}`)
+          if (alive.current) setPreview(next)
+        } catch { /* the quota pane remains usable when prediction is unavailable */ }
+      }, [sessionId, modelId])
+      useEffect(() => {
+        alive.current = true
+        void loadPreview()
+        return () => { alive.current = false }
+      }, [loadPreview])
+      const next = previewNextOf(preview, selection)
+      const summary = next ? effortSummary(next.reasoning, next.selectedEffort) : ''
       return h('button', {
         type: 'button',
         className: 'mfq-entry',
@@ -438,9 +492,16 @@ window.__ModuleLoader__.load({
         'aria-haspopup': 'dialog',
         'aria-label': '模型与剩余额度',
         disabled: !open,
-        onClick: () => { if (open) open({ key: QUOTA_PANE_KEY, title: '模型与剩余额度' }) },
+        onClick: () => {
+          void loadPreview()
+          if (open) open({ key: QUOTA_PANE_KEY, title: '模型与剩余额度' })
+        },
       },
-      h('span', null, '模型与剩余额度'),
+      h('span', { className: 'mfq-entry-main' },
+        h('span', null, '模型与剩余额度'),
+        next
+          ? h('span', { className: 'mfq-entry-hint' }, `预计 ${next.name}${summary ? ` · ${summary}` : ''}`)
+          : null),
       h('span', { className: 'mfq-chevron', 'aria-hidden': 'true' }, '›'))
     }
 
@@ -449,7 +510,13 @@ window.__ModuleLoader__.load({
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(true)
       const [error, setError] = useState('')
+      const [preview, setPreview] = useState(null)
+      const [previewLoading, setPreviewLoading] = useState(true)
+      const [previewError, setPreviewError] = useState('')
+      const [effortBusy, setEffortBusy] = useState(false)
+      const [effortError, setEffortError] = useState('')
       const alive = useRef(true)
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
 
       const load = useCallback(async () => {
         setLoading(true)
@@ -466,11 +533,33 @@ window.__ModuleLoader__.load({
         }
       }, [services])
 
+      const loadPreview = useCallback(async () => {
+        if (!sessionId) {
+          setPreview(null)
+          setPreviewError('')
+          setPreviewLoading(false)
+          return
+        }
+        setPreviewLoading(true)
+        try {
+          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}`)
+          if (alive.current) {
+            setPreview(next)
+            setPreviewError('')
+          }
+        } catch (loadError) {
+          if (alive.current) setPreviewError(loadError && loadError.message ? loadError.message : '读取预计成员失败')
+        } finally {
+          if (alive.current) setPreviewLoading(false)
+        }
+      }, [sessionId])
+
       useEffect(() => {
         alive.current = true
         void load()
+        void loadPreview()
         return () => { alive.current = false }
-      }, [load])
+      }, [load, loadPreview])
 
       let selection = null
       try {
@@ -479,6 +568,28 @@ window.__ModuleLoader__.load({
           selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
         }
       } catch { selection = null }
+
+      const predicted = previewNextOf(preview, selection)
+      const predictedSummary = predicted ? effortSummary(predicted.reasoning, predicted.selectedEffort) : ''
+      const applyEffort = async (provider, model, effort) => {
+        if (!sessionId || effortBusy) return
+        setEffortBusy(true)
+        setEffortError('')
+        try {
+          const next = await api('/effort', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId, provider, model, effort }),
+          })
+          if (alive.current) {
+            setPreview({ sessionId: next.sessionId, now: next.now, aggregates: next.aggregates })
+            setPreviewError('')
+          }
+        } catch (saveError) {
+          if (alive.current) setEffortError(saveError && saveError.message ? saveError.message : '保存思考强度失败')
+        } finally {
+          if (alive.current) setEffortBusy(false)
+        }
+      }
 
       const info = currentModelInfo(selection, snapshot && snapshot.state, snapshot && snapshot.inventory)
       const ds = snapshot ? snapshot.deepseek : null
@@ -549,6 +660,48 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'mfq-rows' }, rows)
       }
 
+      const renderEffortControls = () => {
+        if (!sessionId) return h('div', { className: 'mfq-muted' }, '会话建立后可设置本会话的思考强度。')
+        if (!preview) {
+          return h('div', { className: 'mfq-muted' }, previewLoading ? '正在读取预计成员…' : (previewError || '暂未读取到预计成员。'))
+        }
+        if (!selection || selection.provider !== 'model-fuse') {
+          return h('div', { className: 'mfq-muted' }, '当前对话未选择聚合模型。')
+        }
+        const row = Array.isArray(preview.aggregates) ? preview.aggregates.find(item => item && item.id === selection.model) : null
+        if (!row) return h('div', { className: 'mfq-muted' }, '当前聚合不可用或已停用。')
+        const next = row.next
+        if (!next) return h('div', { className: 'mfq-muted' }, '当前聚合暂无可用成员。')
+        if (!next.reasoning || !Array.isArray(next.reasoning.efforts) || next.reasoning.efforts.length === 0) {
+          return h('div', { className: 'mfq-note' }, `预计成员「${next.name}」没有可配置的思考强度，将使用模型默认行为。`)
+        }
+        const effective = next.selectedEffort || next.reasoning.defaultEffort || null
+        return h('div', { className: 'mfq-effort' },
+          h('div', { className: 'mfq-account-name' }, `预计成员：${next.name} · ${next.providerName}`),
+          h('div', { className: 'mfq-effort-buttons', role: 'radiogroup', 'aria-label': '思考强度' },
+            next.reasoning.efforts.map(item => h('button', {
+              key: item.id,
+              type: 'button',
+              role: 'radio',
+              'aria-checked': effective === item.id,
+              className: `mfq-effort-btn${effective === item.id ? ' is-active' : ''}`,
+              disabled: effortBusy,
+              title: item.description || '',
+              onClick: () => { void applyEffort(next.provider, next.model, item.id) },
+            }, item.name)),
+            next.selectedEffort
+              ? h('button', {
+                key: 'default',
+                type: 'button',
+                className: 'mfq-effort-btn',
+                disabled: effortBusy,
+                onClick: () => { void applyEffort(next.provider, next.model, null) },
+              }, '恢复模型默认')
+              : null),
+          effortError ? h('div', { className: 'mfq-error', role: 'alert' }, effortError) : null,
+          h('div', { className: 'mfq-note' }, '只修改当前会话中这一个成员；切换到其他成员或自动续写到其他成员时，各成员分别使用自己的设置。'))
+      }
+
       return h('div', { className: 'mfq-pane', role: 'group', 'aria-label': '模型与剩余额度' },
         h('div', { className: 'mfq-head' },
           h('div', null,
@@ -558,11 +711,12 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'mfq-refresh',
             autoFocus: true,
-            disabled: loading,
+            disabled: loading || previewLoading,
             'aria-label': '刷新额度',
-            onClick: () => { void load() },
-          }, loading ? '读取中…' : '刷新')),
+            onClick: () => { void load(); void loadPreview() },
+          }, loading || previewLoading ? '读取中…' : '刷新')),
         error ? h('div', { className: 'mfq-error', role: 'alert' }, error) : null,
+        previewError ? h('div', { className: 'mfq-error', role: 'alert' }, previewError) : null,
         h('div', { className: 'mfq-section mfq-current' },
           h('div', { className: 'mfq-kicker' }, '当前会话模型'),
           info
@@ -571,8 +725,18 @@ window.__ModuleLoader__.load({
               h('div', { className: 'mfq-current-meta' }, info.providerName),
               info.actual
                 ? h('div', { className: 'mfq-current-actual' }, `实际成员：${info.actual.modelName} · ${info.actual.providerName}`)
+                : null,
+              predicted
+                ? h('div', { className: 'mfq-current-actual' }, `预计下一成员：${predicted.name} · ${predicted.providerName}${predictedSummary ? ` · ${predictedSummary}` : ''}`)
                 : null)
             : h('div', { className: 'mfq-muted' }, '暂未读取到当前会话模型。')),
+        sessionId && selection && selection.provider === 'model-fuse'
+          ? h('div', { className: 'mfq-section' },
+            h('div', { className: 'mfq-section-head' },
+              h('span', { className: 'mfq-section-title' }, '本会话思考强度'),
+              h('span', { className: 'mfq-badge' }, '逐成员')),
+            renderEffortControls())
+          : null,
         h('div', { className: 'mfq-section' },
           h('div', { className: 'mfq-section-head' },
             h('span', { className: 'mfq-section-title' }, 'DeepSeek 账号'),
@@ -1168,6 +1332,7 @@ window.__ModuleLoader__.load({
         normalizeOfmAccounts, normalizeWorkBuddy, currentModelInfo, loadQuotaSnapshot, loadDeepSeek,
         windowLabel, quotaStatusMessage, providerTitle, walletText,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel,
+        effortName, effortSummary, previewNextOf,
       },
       apply(ctx) {
         const services = { remote: null, version: '', modelDirectories: null }

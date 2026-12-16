@@ -326,3 +326,28 @@ test('image guard helpers match the host capability contract and exclude hidden 
   assert.equal(t.selectionLabel(textSelection, state, inventory), 'Text Provider · Text Only')
   assert.equal(t.selectionLabel(null, state, inventory), '')
 })
+
+test('effort helpers describe member defaults, per-session overrides and aggregate-only previews', () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const reasoning = {
+    defaultEffort: 'medium',
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+  }
+  assert.equal(t.effortName(reasoning, 'high'), 'High')
+  assert.equal(t.effortName(reasoning, 'missing'), null)
+  assert.equal(t.effortName(null, 'high'), null)
+  assert.equal(t.effortSummary(reasoning, null), '思考强度：Medium（模型默认）')
+  assert.equal(t.effortSummary(reasoning, 'high'), '思考强度：High（本会话）')
+  assert.equal(t.effortSummary(reasoning, 'missing'), '思考强度：Medium（模型默认）')
+  assert.equal(t.effortSummary({ efforts: [{ id: 'low', name: 'Low' }] }, null), '思考强度：模型默认')
+  assert.equal(t.effortSummary(null, null), '')
+
+  const next = { provider: 'p1', model: 'a', name: 'A', providerName: 'Provider 1', reasoning, selectedEffort: 'high' }
+  const preview = { aggregates: [{ id: 'pool', next }] }
+  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'pool' }), next)
+  assert.equal(t.previewNextOf(preview, { provider: 'other', model: 'pool' }), null)
+  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'missing' }), null)
+  assert.equal(t.previewNextOf({ aggregates: [{ id: 'down', next: null }] }, { provider: 'model-fuse', model: 'down' }), null)
+  assert.equal(t.previewNextOf(null, { provider: 'model-fuse', model: 'pool' }), null)
+})

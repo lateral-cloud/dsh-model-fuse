@@ -75,10 +75,11 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
         const found = models.find(m => m.id === model)
         return { provider: id, id: model, name: found?.name ?? model, description: found?.description ?? '',
           context: { contextWindow: found?.context ?? 131072 }, defaultMaxTokens: 8192,
-          inputModalities: found?.image ? ['text', 'image'] : ['text'] }
+          inputModalities: found?.image ? ['text', 'image'] : ['text'],
+          ...(found?.reasoning ? { reasoning: found.reasoning } : {}) }
       }
       async * stream(options) {
-        calls.push({ provider: options.provider, model: options.model, messages: options.messages })
+        calls.push({ provider: options.provider, model: options.model, messages: options.messages, reasoningEffort: options.reasoningEffort })
         const scripted = handlers[options.model] ?? [
           { type: 'text-delta', text: `hello from ${options.model}` }, { type: 'finish', reason: { kind: 'stop' } },
         ]
@@ -366,4 +367,65 @@ test('real DSH: configured providerName is used by the native model catalog', ho
   const state = await fuse.call('GET', '/state')
   assert.equal(state.status, 200)
   assert.equal(state.body.config.providerName, '模型聚合')
+})
+
+test('real DSH: preview is read-only and per-member effort reaches only that member in that session', hostRuntime, async t => {
+  const effortsA = {
+    defaultEffort: 'medium',
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+  }
+  const effortsB = {
+    defaultEffort: 'low',
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+  }
+  const fuse = await boot(t, {
+    p1: [
+      { id: 'a', name: 'A', reasoning: effortsA },
+      { id: 'b', name: 'B', reasoning: effortsB },
+    ],
+  })
+  const created = await fuse.call('POST', '/aggregates', { aggregate: {
+    name: 'Main Pool',
+    members: [{ provider: 'p1', model: 'a' }, { provider: 'p1', model: 'b' }],
+  } })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const id = created.body.aggregate.id
+
+  const before = await fuse.call('GET', '/preview?sessionId=session-effort')
+  assert.equal(before.status, 200, JSON.stringify(before.body))
+  const first = before.body.aggregates.find(row => row.id === id)
+  assert.equal(first.next.model, 'a')
+  assert.equal(first.next.selectedEffort, null)
+  assert.deepEqual(JSON.parse(JSON.stringify(first.next.reasoning.efforts.map(item => item.id))), ['low', 'medium', 'high'])
+  const stateAfterPreview = await fuse.call('GET', '/state')
+  assert.equal(stateAfterPreview.body.aggregates.find(row => row.id === id).sessions, 0, 'preview must not pin or activate a model')
+
+  const saved = await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: 'high' })
+  assert.equal(saved.status, 200, JSON.stringify(saved.body))
+  assert.equal(saved.body.effort, 'high')
+  assert.equal(saved.body.aggregates.find(row => row.id === id).next.selectedEffort, 'high')
+  assert.equal((await fuse.call('GET', '/preview?sessionId=other-session')).body.aggregates.find(row => row.id === id).next.selectedEffort, null)
+
+  assert.equal((await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: 'ultra' })).body.error.code, 'UNSUPPORTED_EFFORT')
+  assert.equal((await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'missing', effort: 'high' })).body.error.code, 'MEMBER_NOT_FOUND')
+  assert.equal((await fuse.call('POST', '/effort', { sessionId: '', provider: 'p1', model: 'a', effort: 'high' })).body.error.code, 'INVALID_SESSION')
+
+  // The aggregate itself advertises no reasoning controls, so DSH passes no
+  // reasoningEffort here; the adapter substitutes the stored member override.
+  await fuse.nativeStream(id, { sessionId: 'session-effort' })
+  assert.equal(fuse.calls.at(-1).model, 'a')
+  assert.equal(fuse.calls.at(-1).reasoningEffort, 'high')
+
+  // A different session spreads to b and gets b's own default rather than s1's override.
+  await fuse.nativeStream(id, { sessionId: 'other-session' })
+  assert.equal(fuse.calls.at(-1).model, 'b')
+  // DSH fills each member's own default when the aggregate passes no override.
+  assert.equal(fuse.calls.at(-1).reasoningEffort, 'low')
+
+  const cleared = await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: null })
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.body.effort, null)
+  await fuse.nativeStream(id, { sessionId: 'session-effort' })
+  assert.equal(fuse.calls.at(-1).model, 'a')
+  assert.equal(fuse.calls.at(-1).reasoningEffort, 'medium')
 })
