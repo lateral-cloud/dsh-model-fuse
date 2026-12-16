@@ -1,0 +1,58 @@
+{
+  "name": "dsh-model-fuse",
+  "version": "0.1.3",
+  "private": true,
+  "type": "module",
+  "description": "Hide selected chat models and combine others into ordered, failure-aware failover models with context-aware routing, session spreading and automatic continuation.",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "license": "MIT",
+  "author": "Side-Cloud",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Side-Cloud/dsh-model-fuse.git"
+  },
+  "homepage": "https://github.com/Side-Cloud/dsh-model-fuse#readme",
+  "bugs": {
+    "url": "https://github.com/Side-Cloud/dsh-model-fuse/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "model-failover",
+    "model-router"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  }
+}

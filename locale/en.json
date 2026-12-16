@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model Fuse",
+    "description": "Hide selected models from the chat model picker and combine several models into one ordered, quota-aware aggregate. Model Fuse cools exhausted members, switches automatically, and sends an automatic continuation when a quota wall interrupts an answer."
+  }
+}
