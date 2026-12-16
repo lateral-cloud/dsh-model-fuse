@@ -61,7 +61,10 @@ function installCatalogFilter(controller, adapter) {
   const wrapped = async function catalogFused(...args) {
     const full = await original.apply(target, args)
     if (full === null || typeof full !== 'object' || !Array.isArray(full.groups)) return full
-    return presentCatalog(full, adapter.deps.store.snapshot(), () => null, adapter.deps.providerName)
+    return await presentCatalog(
+      full, adapter.deps.store.snapshot(), () => null, adapter.deps.providerName,
+      aggregate => adapter.capabilitiesOf(aggregate, aggregate.id),
+    )
   }
   // Cordis returns a traced per-reader proxy. Assigning to the proxy would
   // shadow the method only for this reader; write the service's actual target

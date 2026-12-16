@@ -176,6 +176,12 @@ test('real DSH: aggregate is listed natively, hidden members vanish from picker 
   assert.ok(fusedGroup)
   assert.deepEqual(fusedGroup.models.map(m => m.id), [id])
   assert.equal(fusedGroup.models[0].name, 'Main Pool')
+  const withPool = await fuse.call('GET', '/inventory')
+  assert.equal(withPool.status, 200, JSON.stringify(withPool.body))
+  const capabilities = withPool.body.aggregates.find(row => row.id === id)
+  assert.equal(capabilities.available, true)
+  assert.equal(capabilities.vision, true)
+  assert.equal(capabilities.contextWindow, 200000)
   // Model Fuse advertises the largest window and union of input modalities of its usable members.
   // Routing does per-request admission against each member's own window instead of clipping the pool.
   const resolved = await fuse.root.llm.resolveModelInfo(PROVIDER_ID, id)

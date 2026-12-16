@@ -2,5 +2,5 @@ url: https://github.com/Side-Cloud/dsh-model-fuse
 name: Side-Cloud/dsh-model-fuse
 category: model
 description:
-  en: 'Hide selected chat models and combine others into a failover model that routes by context window and session affinity, cools down failures at the right scope, continues after partial output, and adds a current-model and quota panel with a configurable provider name.'
-  zh: '隐藏部分聊天模型，并把多个模型组合为故障切换模型：按上下文窗口和会话粘性路由、按来源或成员冷却故障、在部分回答后自动续写，并提供可本地化的来源名与当前模型/剩余额度面板。'
+  en: 'Hide selected chat models and combine others into a failover model that routes by context window, image support and session affinity, cools failures at the right scope, continues after partial output, guards image drafts with a session-level vision-model switch, and adds a current-model and quota panel with a configurable provider name.'
+  zh: '隐藏部分聊天模型，并把多个模型组合为故障切换模型：按上下文窗口、图片能力和会话粘性路由，按来源或成员冷却故障，在部分回答后自动续写；贴图遇到纯文本模型时给出提示并支持会话级换模型且保留草稿，同时提供可本地化的来源名与当前模型/剩余额度面板。'

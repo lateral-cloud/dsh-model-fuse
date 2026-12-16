@@ -890,18 +890,51 @@ test('mid-answer timeout keeps partial output and queues a native continuation t
   assert.deepEqual(calls.slice(before).map(c => c.model), ['b'])
 })
 
-test('presentation catalog hides selected real models only, removes empty groups, adds enabled aggregates', () => {
+test('presentation catalog hides selected real models only, removes empty groups, adds enabled aggregates', async () => {
   const catalog = { default: {}, groups: [
     { id: 'our-free-model', name: 'Our Free Model', models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
     { id: 'hidden-all', name: 'Hidden all', models: [{ id: 'x', name: 'X' }] },
   ], failures: [], routableProviders: ['our-free-model', 'hidden-all'] }
   const state = { hidden: [keyOf('our-free-model', 'a'), keyOf('hidden-all', 'x')], aggregates: [{ id: 'pool', name: '主力', description: '', enabled: true, members: [{ provider: 'our-free-model', model: 'a' }] }, { id: 'off', name: 'Off', enabled: false, members: [] }] }
-  const got = presentCatalog(catalog, state, () => null)
+  const got = await presentCatalog(catalog, state, () => null)
   assert.deepEqual(got.groups.map(g => g.id), ['our-free-model', PROVIDER_ID])
   assert.deepEqual(got.groups[0].models.map(m => m.id), ['b'])
   assert.deepEqual(got.groups[1].models.map(m => m.id), ['pool'])
   assert.equal(catalog.groups[0].models.length, 2)
   assert.equal(got.hiddenCount, 2)
+})
+
+test('catalog and adapter capabilities agree: only currently usable members advertise image input and window', async t => {
+  const { adapter, store } = harness(t, {
+    members: [['vision', 'v'], ['fake', 'text']],
+    windows: { v: 200000, text: 600000 },
+    images: { v: ['text', 'image'], text: ['text'] },
+  })
+  const aggregate = store.getAggregate('primary')
+  const read = async () => {
+    const catalog = await presentCatalog({ groups: [], failures: [] }, store.snapshot(), () => null, 'Fuse',
+      row => adapter.capabilitiesOf(row, row.id))
+    const listed = catalog.groups.find(group => group.id === PROVIDER_ID).models.find(model => model.id === 'primary')
+    const caps = await adapter.capabilitiesOf(aggregate, 'primary')
+    return { listed, caps }
+  }
+
+  let { listed, caps } = await read()
+  assert.equal(caps.context.contextWindow, 600000)
+  assert.deepEqual(caps.inputModalities, ['text', 'image'])
+  assert.deepEqual(listed.inputModalities, ['text', 'image'])
+
+  store.recordFailure('vision', 'v', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
+  ;({ listed, caps } = await read())
+  assert.equal(caps.context.contextWindow, 600000)
+  assert.deepEqual(caps.inputModalities, ['text'])
+  assert.equal(listed.inputModalities, undefined)
+
+  store.recordFailure('fake', 'text', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
+  ;({ listed, caps } = await read())
+  assert.equal(caps.context, undefined)
+  assert.deepEqual(caps.inputModalities, ['text'])
+  assert.equal(listed.inputModalities, undefined)
 })
 
 test('selection ledger bounds both LRU levels and reports ambiguous usage signatures as unknown', () => {

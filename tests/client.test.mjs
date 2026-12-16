@@ -87,18 +87,27 @@ test('client bundle parses, registers the settings page and model menu slots', (
     },
     get() { return undefined },
     inject(deps, callback) {
-      assert.deepEqual(Array.from(deps), ['remote', 'remote.account'])
-      callback({ remote: { account: { getBalance: async () => ({ ok: true, value: null }) } } })
+      const list = Array.from(deps)
+      if (list.join(',') === 'remote,remote.account') {
+        callback({ remote: { account: { getBalance: async () => ({ ok: true, value: null }) } } })
+      } else if (list.join(',') === 'modelDirectories') {
+        callback({ modelDirectories: { directoryFor() { throw new Error('not used in registration test') } } })
+      } else {
+        assert.fail(`unexpected injected services: ${list.join(',')}`)
+      }
     },
     effect(fn) { fn() },
   }
   exported.apply(ctx)
   const names = registered.map(item => item.options.name).sort()
-  assert.deepEqual(names, ['conversation.input.model.options', 'conversation.input.model.pane', 'settings.section'])
+  assert.deepEqual(names, ['conversation.input.dock', 'conversation.input.model.options', 'conversation.input.model.pane', 'settings.section'])
   const entry = registered.find(item => item.options.name === 'conversation.input.model.options')
   const pane = registered.find(item => item.options.name === 'conversation.input.model.pane')
+  const dock = registered.find(item => item.options.name === 'conversation.input.dock')
   assert.equal(entry.options.id, 'model-fuse-quota')
   assert.equal(pane.options.key, 'model-fuse-quota')
+  assert.equal(dock.options.id, 'model-fuse-image-guard')
+  assert.equal(typeof dock.options.inject, 'function')
   assert.ok(styles.some(node => node.id === 'model-fuse-quota-menu-style'))
 
   const opened = []
@@ -236,4 +245,84 @@ test('missing optional quota plugins only degrade their own section', async () =
   assert.equal(snapshot.workbuddy.ok, true)
   assert.equal(snapshot.workbuddy.value.total, 4)
   assert.equal(snapshot.deepseek.ok && snapshot.workbuddy.ok, true)
+})
+
+test('image guard helpers match the host capability contract and exclude hidden or held members', () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const state = {
+    providerId: 'model-fuse',
+    now: 1_800_000_000_000,
+    hidden: [JSON.stringify(['text-provider', 'hidden-vision'])],
+    aggregates: [],
+    holds: [
+      { provider: 'text-provider', model: 'cooling-vision', quota: { until: 1_800_000_060_000 } },
+      { provider: 'risk-provider', model: null, providerWide: true, quota: { until: null } },
+      { provider: 'vision', model: 'expired', quota: { until: 1_799_999_999_000 } },
+    ],
+  }
+  const inventory = {
+    groups: [
+      {
+        id: 'text-provider', name: 'Text Provider', models: [
+          { id: 'text-only', name: 'Text Only', vision: false },
+          { id: 'vision-local', name: 'Vision Local', vision: true },
+          { id: 'hidden-vision', name: 'Hidden Vision', vision: true },
+          { id: 'cooling-vision', name: 'Cooling Vision', vision: true },
+        ],
+      },
+      {
+        id: 'vision', name: 'Vision Provider', models: [
+          { id: 'v', name: 'V', vision: true },
+          { id: 'expired', name: 'Expired Hold', vision: true },
+        ],
+      },
+      {
+        id: 'risk-provider', name: 'Risk Provider', models: [{ id: 'risk-v', name: 'Risk Vision', vision: true }],
+      },
+    ],
+    aggregates: [
+      { id: 'pool-v', name: 'Vision Pool', available: true, vision: true, contextWindow: 256000 },
+      { id: 'pool-text', name: 'Text Pool', available: true, vision: false },
+      { id: 'pool-down', name: 'Down Pool', available: false, vision: true },
+      { id: 'pool-r', name: 'Risk Pool', available: true, vision: true },
+    ],
+  }
+
+  const textSelection = { provider: 'text-provider', model: 'text-only' }
+  assert.deepEqual(JSON.parse(JSON.stringify(t.modelCapability(textSelection, state, inventory))), {
+    known: true, aggregate: false, vision: false,
+  })
+  assert.equal(t.modelCapability({ provider: 'text-provider', model: 'vision-local' }, state, inventory).vision, true)
+  assert.equal(t.modelCapability({ provider: 'text-provider', model: 'unknown' }, state, inventory).known, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v' }, state, inventory).vision, true)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-text' }, state, inventory).vision, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-down' }, state, inventory).vision, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v' }, state, { ...inventory, aggregates: undefined }).known, false)
+
+  assert.equal(t.memberIsHeld(state, 'text-provider', 'cooling-vision'), true)
+  assert.equal(t.memberIsHeld(state, 'risk-provider', 'risk-v'), true)
+  assert.equal(t.memberIsHeld(state, 'vision', 'v'), false)
+  assert.equal(t.memberIsHeld(state, 'vision', 'expired'), false)
+
+  const candidates = t.imageSwitchCandidates(state, inventory, textSelection)
+  const keys = candidates.map(item => item.key)
+  assert.deepEqual(JSON.parse(JSON.stringify(keys)), [
+    JSON.stringify(['text-provider', 'vision-local']),
+    JSON.stringify(['vision', 'v']),
+    JSON.stringify(['vision', 'expired']),
+    JSON.stringify(['model-fuse', 'pool-v']),
+    JSON.stringify(['model-fuse', 'pool-r']),
+  ])
+  // Same-provider alternates come first; hidden/cooling/provider-held models never appear.
+  assert.equal(candidates[0].provider, 'text-provider')
+  assert.ok(!keys.includes(JSON.stringify(['text-provider', 'hidden-vision'])))
+  assert.ok(!keys.includes(JSON.stringify(['text-provider', 'cooling-vision'])))
+  assert.ok(!keys.includes(JSON.stringify(['risk-provider', 'risk-v'])))
+  assert.ok(!keys.includes(JSON.stringify(['model-fuse', 'pool-text'])))
+  assert.ok(!keys.includes(JSON.stringify(['model-fuse', 'pool-down'])))
+
+  assert.equal(t.selectionLabel({ provider: 'model-fuse', model: 'pool-v' }, { ...state, config: { providerName: '模型聚合' } }, inventory), '模型聚合 · Vision Pool')
+  assert.equal(t.selectionLabel(textSelection, state, inventory), 'Text Provider · Text Only')
+  assert.equal(t.selectionLabel(null, state, inventory), '')
 })

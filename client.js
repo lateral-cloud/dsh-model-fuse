@@ -327,6 +327,18 @@ window.__ModuleLoader__.load({
       .mfq-muted { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
       .mfq-note { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.55; background:var(--dsw-alias-bg-layer-1); border-radius:6px; padding:6px 8px; overflow-wrap:anywhere; }
       .mfq-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfig-dock { width:100%; box-sizing:border-box; margin:0 0 6px; padding:8px 10px; border:1px solid var(--dsw-alias-state-warn-primary,#b7791f); border-radius:10px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.5; display:flex; flex-direction:column; gap:6px; }
+      .mfig-dock[data-tone="info"] { border-color:var(--dsw-alias-border-l2); color:var(--dsw-alias-label-secondary); }
+      .mfig-title { font-weight:650; }
+      .mfig-text { color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+      .mfig-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+      .mfig-select { min-width:0; max-width:100%; flex:1 1 180px; height:28px; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; padding:0 6px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; }
+      .mfig-btn { appearance:none; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); border-radius:6px; padding:3px 9px; font:inherit; font-size:11.5px; cursor:pointer; }
+      .mfig-btn:hover { background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2)); }
+      .mfig-btn:focus-visible, .mfig-select:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .mfig-btn:disabled { opacity:.55; cursor:default; }
+      .mfig-btn-primary { border-color:transparent; background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-on-brand,#fff); }
+      .mfig-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
     `
 
     const CSS = `
@@ -598,6 +610,233 @@ window.__ModuleLoader__.load({
       const info = group ? group.models.find(m => m.id === model) : null
       return { providerName: group ? group.name : provider, modelName: info ? info.name : model }
     }
+
+    const IMAGE_BLOCK_REASON = '当前模型不支持图片输入，请切换支持图片的模型或移除图片后再发送。'
+
+    function modelCapability(selection, state, inventory) {
+      if (!selection || !selection.model || !state || !inventory) return { known: false }
+      if (state.providerId && selection.provider === state.providerId) {
+        const row = Array.isArray(inventory.aggregates)
+          ? inventory.aggregates.find(item => item && item.id === selection.model)
+          : null
+        if (!row) return { known: false }
+        return {
+          known: true,
+          aggregate: true,
+          available: row.available === true,
+          vision: row.available === true && row.vision === true,
+          contextWindow: typeof row.contextWindow === 'number' ? row.contextWindow : 0,
+        }
+      }
+      const group = Array.isArray(inventory.groups)
+        ? inventory.groups.find(item => item && item.id === selection.provider)
+        : null
+      const model = group && Array.isArray(group.models)
+        ? group.models.find(item => item && item.id === selection.model)
+        : null
+      if (!model) return { known: false }
+      return { known: true, aggregate: false, vision: model.vision === true }
+    }
+
+    function memberIsHeld(state, provider, model) {
+      const now = state && Number.isFinite(state.now) ? state.now : Date.now()
+      const holds = state && Array.isArray(state.holds) ? state.holds : []
+      for (const hold of holds) {
+        if (!hold || hold.provider !== provider) continue
+        if (hold.providerWide !== true && hold.model !== model) continue
+        const until = hold.quota ? hold.quota.until : undefined
+        if (typeof until === 'number' && until <= now) continue
+        return true
+      }
+      return false
+    }
+
+    /**
+     * Concrete or aggregate models the user can switch to for an image draft.
+     * Hidden and cooling members are excluded, just as the host router would
+     * skip them. Same-provider choices stay closest to the current selection.
+     */
+    function imageSwitchCandidates(state, inventory, selection) {
+      if (!state || !inventory) return []
+      const hidden = new Set(Array.isArray(state.hidden) ? state.hidden : [])
+      const candidates = []
+      const groups = Array.isArray(inventory.groups) ? inventory.groups : []
+      for (const group of groups) {
+        if (!group || !Array.isArray(group.models)) continue
+        for (const model of group.models) {
+          if (!model || model.vision !== true || !model.id) continue
+          if (hidden.has(keyOf(group.id, model.id))) continue
+          if (memberIsHeld(state, group.id, model.id)) continue
+          candidates.push({
+            key: keyOf(group.id, model.id),
+            provider: group.id, model: model.id,
+            name: model.name || model.id,
+            providerName: group.name || group.id,
+            aggregate: false,
+            contextWindow: typeof model.contextWindow === 'number' ? model.contextWindow : 0,
+          })
+        }
+      }
+      const aggregates = Array.isArray(inventory.aggregates) ? inventory.aggregates : []
+      for (const row of aggregates) {
+        if (!row || row.available !== true || row.vision !== true || !row.id || !state.providerId) continue
+        if (selection && selection.provider === state.providerId && selection.model === row.id) continue
+        candidates.push({
+          key: keyOf(state.providerId, row.id),
+          provider: state.providerId, model: row.id,
+          name: row.name || row.id,
+          providerName: (state.config && state.config.providerName) || PROVIDER_FALLBACK_NAME,
+          aggregate: true,
+          contextWindow: typeof row.contextWindow === 'number' ? row.contextWindow : 0,
+        })
+      }
+      if (!selection || !selection.provider) return candidates
+      const same = candidates
+        .filter(item => item.provider === selection.provider)
+        .sort((a, b) => (b.contextWindow || 0) - (a.contextWindow || 0))
+      const rest = candidates.filter(item => item.provider !== selection.provider)
+      return [...same, ...rest]
+    }
+
+    function selectionLabel(selection, state, inventory) {
+      if (!selection || !selection.model) return ''
+      if (state && selection.provider === state.providerId) {
+        const rows = [
+          ...(state.aggregates && Array.isArray(state.aggregates) ? state.aggregates : []),
+          ...(inventory && inventory.aggregates && Array.isArray(inventory.aggregates) ? inventory.aggregates : []),
+        ]
+        const row = rows.find(item => item && item.id === selection.model)
+        const providerName = (state.config && state.config.providerName) || PROVIDER_FALLBACK_NAME
+        return `${providerName} · ${row ? (row.name || row.id) : selection.model}`
+      }
+      const group = inventory && Array.isArray(inventory.groups)
+        ? inventory.groups.find(item => item && item.id === selection.provider)
+        : null
+      const model = group && Array.isArray(group.models)
+        ? group.models.find(item => item && item.id === selection.model)
+        : null
+      return `${group ? (group.name || group.id) : (selection.provider || '未知来源')} · ${model ? (model.name || model.id) : selection.model}`
+    }
+
+    const PROVIDER_FALLBACK_NAME = 'Model Fuse'
+
+    function ImageGuardDock(props) {
+      const input = typeof props.useInput === 'function' ? props.useInput(s => s) : null
+      let selection = null
+      try {
+        if (typeof props.useProjection === 'function') {
+          const projected = props.useProjection('modelSelection')
+          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
+        }
+      } catch { selection = null }
+
+      const [snap, setSnap] = useState({ state: null, inventory: null })
+      const [targetKey, setTargetKey] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [guardError, setGuardError] = useState('')
+      const alive = useRef(true)
+      const selectionProvider = selection ? selection.provider : ''
+      const selectionModel = selection ? selection.model : ''
+
+      const refresh = useCallback(async () => {
+        try {
+          const next = await loadPluginSnapshot()
+          if (!alive.current) return
+          setSnap(previous => ({
+            state: next.state || previous.state,
+            inventory: next.inventory || previous.inventory,
+          }))
+        } catch { /* keep the previous snapshot; the host still enforces images */ }
+      }, [])
+
+      useEffect(() => {
+        alive.current = true
+        void refresh()
+        const timer = setInterval(() => { void refresh() }, 30000)
+        const onFocus = () => { void refresh() }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('focus', onFocus)
+        return () => {
+          alive.current = false
+          clearInterval(timer)
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('focus', onFocus)
+        }
+      }, [refresh, selectionProvider, selectionModel])
+
+      const attachmentIds = input && Array.isArray(input.attachmentIds) ? input.attachmentIds : EMPTY_ARRAY
+      let imageIds = []
+      try {
+        if (typeof props.imagesInDraft === 'function' && attachmentIds.length > 0) imageIds = props.imagesInDraft(attachmentIds)
+      } catch { imageIds = [] }
+      if (!Array.isArray(imageIds)) imageIds = []
+
+      const capability = modelCapability(selection, snap.state, snap.inventory)
+      const candidates = imageSwitchCandidates(snap.state, snap.inventory, selection)
+      const shouldBlock = imageIds.length > 0 && capability.known && capability.vision !== true
+      const showInfo = imageIds.length > 0 && capability.known && capability.aggregate && capability.vision === true
+      const setBlock = props.setImageBlock
+
+      useEffect(() => {
+        if (typeof setBlock === 'function') setBlock(shouldBlock)
+      }, [shouldBlock, setBlock])
+      useEffect(() => () => {
+        if (typeof setBlock === 'function') setBlock(false)
+      }, [setBlock])
+
+      if (!input || imageIds.length === 0) return null
+      if (showInfo) {
+        return h('div', { className: 'mfig-dock', 'data-tone': 'info', role: 'status' },
+          '已附加图片：Model Fuse 会自动选择支持图片的成员处理，不会把图片发给纯文本成员。')
+      }
+      if (!shouldBlock) return null
+
+      const chosen = candidates.find(item => item.key === targetKey) || candidates[0] || null
+      const actions = props.inputActions || {}
+      const removeImages = () => {
+        if (typeof actions.removeAttachment !== 'function') return
+        for (const id of imageIds) {
+          try { actions.removeAttachment(id) } catch { /* next render retries the state; host remains guard */ }
+        }
+      }
+      const switchModel = async () => {
+        if (!chosen || typeof props.switchSessionModel !== 'function') return
+        setBusy(true)
+        setGuardError('')
+        try {
+          const result = await props.switchSessionModel({ provider: chosen.provider, model: chosen.model })
+          if (result && result.ok === false) setGuardError(result.error || '切换模型失败，请重试')
+          else {
+            void refresh()
+          }
+        } catch (error) {
+          setGuardError(error && error.message ? error.message : '切换模型失败，请重试')
+        } finally {
+          setBusy(false)
+        }
+      }
+      const name = selectionLabel(selection, snap.state, snap.inventory) || selectionModel
+      return h('section', { className: 'mfig-dock', role: 'alert', 'aria-label': '图片与当前模型不匹配' },
+        h('div', { className: 'mfig-title' }, '当前模型无法处理图片'),
+        h('div', { className: 'mfig-text' }, `当前模型「${name}」不支持图片输入，草稿里有 ${imageIds.length} 张图片。请先切换模型，或移除图片后再发送；插件不会把图片发给纯文本模型。`),
+        candidates.length > 0
+          ? h('div', { className: 'mfig-row' },
+              h('select', {
+                className: 'mfig-select',
+                'aria-label': '选择支持图片的模型',
+                value: chosen ? chosen.key : '',
+                disabled: busy,
+                onChange: event => { setTargetKey(event.target.value); setGuardError('') },
+              }, candidates.map(item => h('option', { key: item.key, value: item.key }, `${item.providerName} · ${item.name}`))),
+              h('button', {
+                type: 'button', className: 'mfig-btn mfig-btn-primary', disabled: busy,
+                onClick: () => void switchModel(),
+              }, busy ? '切换中…' : '切换模型并保留草稿'))
+          : h('div', { className: 'mfig-text' }, '没有其他可用且支持图片的模型。请恢复视觉模型，或移除图片后再发送。'),
+        h('div', { className: 'mfig-row' },
+          h('button', { type: 'button', className: 'mfig-btn', disabled: busy, onClick: removeImages }, `移除图片（${imageIds.length}）`),
+          h('span', { className: 'mfig-text' }, '切换后不会自动发送，确认草稿后再点发送。')),
+        guardError ? h('div', { className: 'mfig-error', role: 'alert' }, guardError) : null)
+    }
+    const EMPTY_ARRAY = []
 
     function memberStatus(member, now) {
       const quota = member.quota
@@ -928,9 +1167,10 @@ window.__ModuleLoader__.load({
       __test: {
         normalizeOfmAccounts, normalizeWorkBuddy, currentModelInfo, loadQuotaSnapshot, loadDeepSeek,
         windowLabel, quotaStatusMessage, providerTitle, walletText,
+        modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel,
       },
       apply(ctx) {
-        const services = { remote: null, version: '' }
+        const services = { remote: null, version: '', modelDirectories: null }
         try {
           const boot = typeof window !== 'undefined' && window.__DSH_BOOT__
           if (boot && typeof boot.version === 'string') services.version = boot.version
@@ -943,6 +1183,17 @@ window.__ModuleLoader__.load({
           if (!services.remote && typeof ctx.inject === 'function') {
             ctx.inject(['remote', 'remote.account'], scope => {
               services.remote = scope && scope.remote ? scope.remote : null
+            })
+          }
+        } catch {}
+        try {
+          const directories = typeof ctx.get === 'function' ? ctx.get('modelDirectories') : ctx.modelDirectories
+          if (directories) services.modelDirectories = directories
+        } catch {}
+        try {
+          if (!services.modelDirectories && typeof ctx.inject === 'function') {
+            ctx.inject(['modelDirectories'], scope => {
+              services.modelDirectories = scope && scope.modelDirectories ? scope.modelDirectories : null
             })
           }
         } catch {}
@@ -967,6 +1218,70 @@ window.__ModuleLoader__.load({
           }, props => h(ErrorBoundary, null, h(ModelQuotaPane, { ...props, services }))))
         } catch (error) {
           if (typeof console !== 'undefined' && console.warn) console.warn('[model-fuse] quota menu unavailable:', error)
+        }
+        try {
+          const getConversation = sessionId => {
+            try {
+              const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions
+              const scope = sessions && typeof sessions.scope === 'function' ? sessions.scope(sessionId) : null
+              if (!scope) return null
+              return typeof scope.get === 'function' ? scope.get('conversation') : scope.conversation
+            } catch { return null }
+          }
+          const injectDock = sessionId => ({
+            imagesInDraft(ids) {
+              if (!Array.isArray(ids) || ids.length === 0) return []
+              try {
+                const conversation = getConversation(sessionId)
+                if (!conversation || typeof conversation.resolveDraftAttachments !== 'function') return []
+                const values = conversation.resolveDraftAttachments(ids)
+                if (!Array.isArray(values)) return []
+                return values.filter(value => value && value.kind === 'image' && typeof value.id === 'string').map(value => value.id)
+              } catch { return [] }
+            },
+            setImageBlock(active) {
+              try {
+                const conversation = getConversation(sessionId)
+                const blocks = conversation && conversation.blocks ? conversation.blocks : null
+                if (!blocks || typeof blocks.set !== 'function' || typeof blocks.storeFor !== 'function') return
+                const store = blocks.storeFor(sessionId)
+                const current = store && typeof store.getSnapshot === 'function' ? store.getSnapshot() : undefined
+                const own = !!current && current.reason === IMAGE_BLOCK_REASON
+                if (active) {
+                  if (current === undefined || current === null || own) blocks.set(sessionId, { reason: IMAGE_BLOCK_REASON })
+                } else if (own) {
+                  blocks.set(sessionId, undefined)
+                }
+              } catch { /* the host adapter remains the hard guard */ }
+            },
+            async switchSessionModel(target) {
+              try {
+                const directories = services.modelDirectories
+                if (directories && typeof directories.directoryFor === 'function') {
+                  const directory = directories.directoryFor(sessionId)
+                  const result = await directory.select({ provider: target.provider, model: target.model })
+                  if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
+                  return { ok: true }
+                }
+                const remote = services.remote
+                if (remote && remote.session && typeof remote.session.selectModel === 'function') {
+                  const result = await remote.session.selectModel({ sessionId, provider: target.provider, model: target.model })
+                  if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
+                  return { ok: true }
+                }
+                return { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
+              } catch (error) {
+                return { ok: false, error: error && error.message ? error.message : '切换模型失败，请重试' }
+              }
+            },
+          })
+          ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+            name: 'conversation.input.dock',
+            id: 'model-fuse-image-guard',
+            inject: injectDock,
+          }, props => h(ErrorBoundary, null, h(ImageGuardDock, props))))
+        } catch (error) {
+          if (typeof console !== 'undefined' && console.warn) console.warn('[model-fuse] image guard unavailable:', error)
         }
       },
     }
