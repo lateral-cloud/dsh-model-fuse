@@ -510,6 +510,219 @@ test('wrapped directory replaces the store, forwards native transitions and swit
   assert.equal(service.directoryFor, originalDirectoryFor, 'the original directoryFor is restored on dispose')
 })
 
+test('stale shared model catalog is refreshed when live state is missing fake models', async () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const realGroups = [{ id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }] }]
+  const freshCatalog = {
+    groups: [
+      ...realGroups,
+      { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a', name: 'A' }] },
+    ],
+  }
+  const calls = []
+  const catalog = {
+    store: memoryStore({ status: 'ready', value: { groups: realGroups } }),
+    refresh() {
+      calls.push('refresh')
+      this.store.set({ status: 'loading' })
+    },
+    load() {
+      calls.push('load')
+      this.store.set({ status: 'ready', value: freshCatalog })
+      return Promise.resolve()
+    },
+  }
+  t.attachModelDirectories({ catalog })
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse',
+    hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [{ provider: 'p', model: 'a', fakeId: 'pool--a' }],
+    }],
+  })
+  assert.deepEqual(calls, ['refresh', 'load'])
+  assert.equal(t.catalogHasFakeModels(['pool--a']), true)
+  const view = t.directoryView('s1', {
+    current: { provider: 'model-fuse', model: 'pool--a' },
+    groups: freshCatalog.groups, status: 'ready', pending: null, error: null,
+  })
+  assert.deepEqual(plain(view.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(view.groups[0].models.map(model => model.id)), ['pool--a'])
+})
+
+test('wrapped aggregate selection refreshes a stale catalog before posting the session switch', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const realGroups = [{ id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }] }]
+  const freshCatalog = {
+    groups: [
+      ...realGroups,
+      { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a', name: 'A' }] },
+    ],
+  }
+  const calls = []
+  const catalog = {
+    store: memoryStore({ status: 'ready', value: { groups: realGroups } }),
+    refresh() {
+      calls.push('refresh')
+      this.store.set({ status: 'loading' })
+    },
+    load() {
+      calls.push('load')
+      this.store.set({ status: 'ready', value: freshCatalog })
+      return Promise.resolve()
+    },
+  }
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse', hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [{ provider: 'p', model: 'a', fakeId: 'pool--a' }],
+    }],
+  })
+  t.attachModelDirectories({ catalog })
+  const base = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups: realGroups,
+    status: 'ready', pending: null, error: null,
+  })
+  const nativeSelects = []
+  const real = {
+    store: base,
+    async load() { return this.store.getSnapshot() },
+    async select(selection) { nativeSelects.push(selection) },
+  }
+  const requests = []
+  sandbox.fetch = async (url, init) => {
+    calls.push('fetch')
+    assert.equal(String(url), '/api/model-fuse/session-model')
+    const body = JSON.parse(init.body)
+    requests.push(body)
+    base.set({
+      current: { provider: body.provider, model: body.model },
+      groups: freshCatalog.groups, status: 'ready', pending: null,
+    })
+    return jsonResponse({ ok: true, selected: { provider: body.provider, model: body.model } })
+  }
+  try {
+    const wrapped = t.wrapDirectory(real, 's1')
+    const result = await wrapped.select({ provider: 'p', model: 'pool--a' })
+    assert.equal(result.ok, true)
+    assert.deepEqual(calls, ['refresh', 'load', 'fetch'])
+    assert.deepEqual(requests, [{ sessionId: 's1', provider: 'model-fuse', model: 'pool--a' }])
+    assert.equal(nativeSelects.length, 0)
+    const snapshot = wrapped.store.getSnapshot()
+    assert.deepEqual(plain(snapshot.groups.map(group => group.id)), ['p'])
+    assert.deepEqual(plain(snapshot.current), { provider: 'p', model: 'pool--a' })
+    assert.equal(snapshot.routable, true)
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+})
+
+test('wrapped directory heals a stale catalog when a session enters aggregate mode outside the dock', async () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const realGroups = [{ id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }] }]
+  const freshCatalog = {
+    groups: [
+      ...realGroups,
+      { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a', name: 'A' }] },
+    ],
+  }
+  const calls = []
+  const catalog = {
+    store: memoryStore({ status: 'ready', value: { groups: realGroups } }),
+    refresh() {
+      calls.push('refresh')
+      this.store.set({ status: 'loading' })
+    },
+    load() {
+      calls.push('load')
+      this.store.set({ status: 'ready', value: freshCatalog })
+      return Promise.resolve()
+    },
+  }
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse', hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [{ provider: 'p', model: 'a', fakeId: 'pool--a' }],
+    }],
+  })
+  t.attachModelDirectories({ catalog })
+  const base = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups: realGroups,
+    status: 'ready', pending: null, error: null,
+  })
+  const real = {
+    store: base,
+    async load() { return this.store.getSnapshot() },
+    async select() {},
+  }
+  try {
+    const wrapped = t.wrapDirectory(real, 's1')
+    base.set({ current: { provider: 'model-fuse', model: 'pool--a' } })
+    assert.deepEqual(calls, ['refresh', 'load'])
+    base.set({ groups: freshCatalog.groups })
+    const snapshot = wrapped.store.getSnapshot()
+    assert.deepEqual(plain(snapshot.groups.map(group => group.id)), ['p'])
+    assert.deepEqual(plain(snapshot.current), { provider: 'p', model: 'pool--a' })
+    assert.equal(snapshot.routable, true)
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+})
+
+test('aggregate switch is rejected when refreshing the catalog still cannot expose the fake model', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const realGroups = [{ id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }] }]
+  const catalog = {
+    store: memoryStore({ status: 'ready', value: { groups: realGroups } }),
+    refresh() { this.store.set({ status: 'loading' }) },
+    load() {
+      this.store.set({ status: 'ready', value: { groups: realGroups } })
+      return Promise.resolve()
+    },
+  }
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse', hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [{ provider: 'p', model: 'a', fakeId: 'pool--a' }],
+    }],
+  })
+  t.attachModelDirectories({ catalog })
+  const base = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups: realGroups,
+    status: 'ready', pending: null, error: null,
+  })
+  const real = {
+    store: base,
+    async load() { return this.store.getSnapshot() },
+    async select() {},
+  }
+  let fetchCount = 0
+  sandbox.fetch = async () => {
+    fetchCount += 1
+    throw new Error('must not request a model switch with an invisible aggregate')
+  }
+  try {
+    const wrapped = t.wrapDirectory(real, 's1')
+    const result = await wrapped.select({ provider: 'p', model: 'pool--a' })
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, 'CATALOG_STALE')
+    assert.equal(fetchCount, 0)
+    assert.equal(base.getSnapshot().status, 'error')
+    assert.match(base.getSnapshot().error, /模型目录尚未刷新/)
+    assert.deepEqual(plain(base.getSnapshot().current), { provider: 'p', model: 'a' })
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+})
+
 test('directory migrations stay in the same aggregate or fall back to the session real model via the session endpoint', async () => {
   const { exported, sandbox } = loadClient()
   const t = exported.__test

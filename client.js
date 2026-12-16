@@ -97,6 +97,14 @@ window.__ModuleLoader__.load({
       aggregates: [],
       listeners: new Set(),
     }
+    let modelDirectoriesService = null
+    const catalogRefresh = {
+      promise: null,
+      lastKey: '',
+      lastAt: 0,
+      stateKey: '',
+      stateAt: 0,
+    }
 
     function updateDirectoryFilterState(state) {
       if (!state || !Array.isArray(state.aggregates)) return
@@ -117,6 +125,7 @@ window.__ModuleLoader__.load({
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         try { window.dispatchEvent(new CustomEvent('model-fuse:state', { detail: state })) } catch { /* optional UI signal */ }
       }
+      try { ensureCatalogForState(state) } catch { /* catalog refresh is best effort */ }
     }
 
     function findFakeAggregate(modelId) {
@@ -155,6 +164,108 @@ window.__ModuleLoader__.load({
       if (!state || !Array.isArray(state.groups) || !selection) return false
       return state.groups.some(group => group && group.id === selection.provider
         && Array.isArray(group.models) && group.models.some(model => model && model.id === selection.model))
+    }
+
+    // ------------------------------------------------------------------
+    // Shared model catalog freshness.
+    // DSH's ModelCatalogDirectory caches a ready catalog for the whole host
+    // generation and never reloads it on a session switch. If that cache was
+    // populated before Model Fuse's host catalog wrapper was active (or before
+    // an aggregate definition changed), the fake models can be missing even
+    // though /state and /api/models/catalog are current. Refresh the shared
+    // catalog whenever the live state or an aggregate switch proves it stale.
+    // ------------------------------------------------------------------
+    function sharedModelCatalog() {
+      try {
+        const directories = modelDirectoriesService
+        return directories && directories.catalog ? directories.catalog : null
+      } catch { return null }
+    }
+
+    function rawCatalogValue() {
+      const catalog = sharedModelCatalog()
+      try {
+        const snapshot = catalog && catalog.store && typeof catalog.store.getSnapshot === 'function'
+          ? catalog.store.getSnapshot() : null
+        return snapshot && snapshot.value ? snapshot.value : null
+      } catch { return null }
+    }
+
+    function catalogFakeModels() {
+      const value = rawCatalogValue()
+      const groups = value && Array.isArray(value.groups) ? value.groups : []
+      const fuse = groups.find(group => group && group.id === DIRECTORY_FILTER.providerId)
+      return fuse && Array.isArray(fuse.models) ? fuse.models : []
+    }
+
+    function catalogHasFakeModels(fakeIds) {
+      const ids = Array.isArray(fakeIds) ? fakeIds.filter(id => typeof id === 'string' && id) : []
+      if (ids.length === 0) return true
+      const catalog = sharedModelCatalog()
+      if (!catalog) return true
+      const present = new Set(catalogFakeModels().map(model => model && model.id))
+      return ids.every(id => present.has(id))
+    }
+
+    function refreshSharedModelCatalog(key, force) {
+      const catalog = sharedModelCatalog()
+      if (!catalog) return Promise.resolve(false)
+      if (catalogRefresh.promise) return catalogRefresh.promise
+      const now = Date.now()
+      if (!force && key && key === catalogRefresh.lastKey && now - catalogRefresh.lastAt < 3000) {
+        return Promise.resolve(false)
+      }
+      catalogRefresh.lastKey = key || ''
+      catalogRefresh.lastAt = now
+      let requested
+      try {
+        if (typeof catalog.refresh === 'function') catalog.refresh()
+        requested = typeof catalog.load === 'function' ? Promise.resolve(catalog.load()) : Promise.resolve()
+      } catch {
+        return Promise.resolve(false)
+      }
+      const pending = requested
+        .then(() => true, () => false)
+        .finally(() => { if (catalogRefresh.promise === pending) catalogRefresh.promise = null })
+      catalogRefresh.promise = pending
+      return pending
+    }
+
+    function ensureCatalogForState(state) {
+      if (!state || !Array.isArray(state.aggregates)) return
+      const catalog = sharedModelCatalog()
+      if (!catalog) return
+      const ids = []
+      for (const row of DIRECTORY_FILTER.aggregates) {
+        if (!row || row.enabled === false) continue
+        for (const member of row.members) if (member && member.fakeId) ids.push(member.fakeId)
+      }
+      if (ids.length === 0 || catalogHasFakeModels(ids)) return
+      const key = `state:${ids.length}:${ids[0] || ''}:${ids[ids.length - 1] || ''}`
+      const now = Date.now()
+      if (key === catalogRefresh.stateKey && now - catalogRefresh.stateAt < 60000) return
+      catalogRefresh.stateKey = key
+      catalogRefresh.stateAt = now
+      void refreshSharedModelCatalog(key, true)
+    }
+
+    function healSessionCatalog(sessionId, state) {
+      if (!state || !DIRECTORY_FILTER.ready) return
+      if (!sharedModelCatalog()) return
+      const selected = state.pending || state.current
+      const fake = fakeMemberOf(selected)
+      if (!fake) return
+      const present = new Set(catalogFakeModels().map(model => model && model.id))
+      if (present.has(fake.member.fakeId)) return
+      void refreshSharedModelCatalog(`session:${sessionId}:${fake.member.fakeId}`)
+    }
+
+    async function ensureAggregateCatalogForSelection(selection) {
+      if (!selection || selection.provider !== DIRECTORY_FILTER.providerId) return true
+      if (!sharedModelCatalog()) return true
+      if (catalogHasFakeModels([selection.model])) return true
+      await refreshSharedModelCatalog(`switch:${selection.model}`, true)
+      return catalogHasFakeModels([selection.model])
     }
 
     function directoryView(sessionId, state) {
@@ -319,6 +430,14 @@ window.__ModuleLoader__.load({
       const store = real.store
       store.update(s => { s.status = 'selecting'; s.pending = selection; s.error = null })
       try {
+        if (selection && selection.provider === DIRECTORY_FILTER.providerId) {
+          const available = await ensureAggregateCatalogForSelection(selection)
+          if (!available) {
+            const message = '模型目录尚未刷新，请稍后重试'
+            store.update(s => { s.status = 'error'; s.pending = null; s.error = message })
+            return { ok: false, error: { code: 'CATALOG_STALE', message } }
+          }
+        }
         await requestSessionModel(sessionId, selection)
         store.update(s => { s.status = 'ready'; s.pending = null; s.error = null })
         return { ok: true, value: undefined }
@@ -365,10 +484,12 @@ window.__ModuleLoader__.load({
       const onSource = () => {
         emit()
         migrateSessionDirectory(real, sessionId, source)
+        try { healSessionCatalog(sessionId, source.getSnapshot()) } catch { /* catalog check is optional */ }
       }
       const onFilter = () => {
         emit()
         migrateSessionDirectory(real, sessionId, source)
+        try { healSessionCatalog(sessionId, source.getSnapshot()) } catch { /* catalog check is optional */ }
       }
       const offSource = source.subscribe(onSource)
       DIRECTORY_FILTER.listeners.add(onFilter)
@@ -455,12 +576,27 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function attachModelDirectories(directories) {
+      if (!directories) return null
+      if (modelDirectoriesService !== directories) {
+        catalogRefresh.promise = null
+        catalogRefresh.lastKey = ''
+        catalogRefresh.lastAt = 0
+        catalogRefresh.stateKey = ''
+        catalogRefresh.stateAt = 0
+      }
+      modelDirectoriesService = directories
+      patchDirectoryFor(directories)
+      return directories
+    }
+
     function disposeDirectoryPatch() {
       for (const cleanup of directoryPatch.cleanup.splice(0)) {
         try { cleanup() } catch { /* ignore */ }
       }
       directoryPatch.targets.clear()
       directoryPatch.wrappers.clear()
+      modelDirectoriesService = null
     }
 
     const DOCK_CSS = `
@@ -1319,12 +1455,15 @@ window.__ModuleLoader__.load({
         aggregateIdOfFake, fmtRemaining, requestSessionModel, loadPluginSnapshot,
         rememberRealSelection, recalledRealSelection, fallbackRealSelection,
         migrateSessionDirectory, wrapDirectory, selectDirectoryViaSession, patchDirectoryFor, disposeDirectoryPatch,
+        attachModelDirectories, ensureCatalogForState, refreshSharedModelCatalog, catalogHasFakeModels,
+        ensureAggregateCatalogForSelection, healSessionCatalog,
         enabledAggregatesOf,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel, effortOptionsFor,
         directoryView, updateDirectoryFilterState,
       },
       apply(ctx) {
         const services = { remote: null, version: '', modelDirectories: null }
+        modelDirectoriesService = null
         try {
           const boot = typeof window !== 'undefined' && window.__DSH_BOOT__
           if (boot && typeof boot.version === 'string') services.version = boot.version
@@ -1342,14 +1481,13 @@ window.__ModuleLoader__.load({
         } catch {}
         try {
           const directories = typeof ctx.get === 'function' ? ctx.get('modelDirectories') : ctx.modelDirectories
-          if (directories) services.modelDirectories = directories
-          patchDirectoryFor(services.modelDirectories)
+          if (directories) services.modelDirectories = attachModelDirectories(directories)
         } catch {}
         try {
           if (!services.modelDirectories && typeof ctx.inject === 'function') {
             ctx.inject(['modelDirectories'], scope => {
-              services.modelDirectories = scope && scope.modelDirectories ? scope.modelDirectories : null
-              patchDirectoryFor(services.modelDirectories)
+              const directories = scope && scope.modelDirectories ? scope.modelDirectories : null
+              services.modelDirectories = attachModelDirectories(directories)
             })
           }
         } catch {}
@@ -1382,7 +1520,12 @@ window.__ModuleLoader__.load({
             }
           const switchModel = async (sessionId, target) => {
             try {
-              const selected = await requestSessionModel(sessionId, { provider: target.provider, model: target.model })
+              const selection = { provider: target.provider, model: target.model }
+              if (selection.provider === DIRECTORY_FILTER.providerId) {
+                const available = await ensureAggregateCatalogForSelection(selection)
+                if (!available) return { ok: false, error: '模型目录尚未刷新，请稍后重试' }
+              }
+              const selected = await requestSessionModel(sessionId, selection)
               if (selected && selected.provider !== DIRECTORY_FILTER.providerId) rememberRealSelection(sessionId, selected)
               return { ok: true, selected }
             } catch (error) {

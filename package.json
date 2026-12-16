@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-fuse",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": true,
   "type": "module",
   "description": "Combine chat models into native per-member fake models that keep the real model name and real provider grouping, with per-member reasoning levels, an independent per-session aggregate selector, failure-aware failover, context-aware routing, session spreading and automatic continuation.",
