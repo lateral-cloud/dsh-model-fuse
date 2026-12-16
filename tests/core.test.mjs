@@ -921,8 +921,11 @@ test('presentation catalog keeps real groups complete and advertises one fake mo
   assert.deepEqual(got.groups[2].models.map(m => m.id), fakeIds)
   assert.notEqual(fakeIds[0], fakeIds[1])
   const [first] = got.groups[2].models
-  assert.match(first.name, /主力/)
-  assert.ok(first.description.includes('our-free-model/a'))
+  // Fake models carry the real model's own name, never the aggregate name or
+  // an aggregate-member badge.
+  assert.equal(first.name, 'our-free-model:a')
+  assert.equal(first.description, undefined)
+  assert.equal('badge' in first, false)
   // The fake model has no aggregate-level thinking setting until configured.
   assert.equal(first.reasoning, undefined)
   assert.equal(catalog.groups[0].models.length, 2)
@@ -1163,7 +1166,9 @@ test('aggregate members declare fixed multi-effort options; fake selection picks
     defaultEffort: 'low',
     efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
   }
-  const infos = (_provider, model) => ({ reasoning: model === 'a' ? reasoningA : reasoningB })
+  const infos = (_provider, model) => model === 'a'
+    ? { name: 'Alpha', description: 'Real A description', reasoning: reasoningA }
+    : { name: 'Beta', reasoning: reasoningB }
   const file = tempFile(t)
   const h = harness(t, {
     file, infos,
@@ -1191,12 +1196,25 @@ test('aggregate members declare fixed multi-effort options; fake selection picks
   const catalog = await presentCatalog({ groups: [], failures: [] }, h.store.snapshot(),
     (provider, model) => h.adapter.memberInfo({ provider, model }), 'Fuse')
   const models = new Map(catalog.groups.find(group => group.id === PROVIDER_ID).models.map(model => [model.id, model]))
+  assert.equal(models.get(fakeA).name, 'Alpha')
+  assert.equal(models.get(fakeA).description, 'Real A description')
+  assert.equal('badge' in models.get(fakeA), false)
+  assert.equal(models.get(fakeB).name, 'Beta')
+  assert.equal(models.get(fakeB).description, undefined)
+  assert.equal('badge' in models.get(fakeB), false)
+  assert.equal(models.get(fakeA).name.includes('主力'), false)
+  assert.equal(models.get(fakeA).name.includes('思考'), false)
   // a's real default is medium, which it did not allow: the advertised default
   // falls back to the first allowed effort in the real model's order (low).
   assert.deepEqual(models.get(fakeA).reasoning.efforts.map(effort => effort.id), ['low', 'high'])
   assert.equal(models.get(fakeA).reasoning.defaultEffort, 'low')
   assert.deepEqual(models.get(fakeB).reasoning.efforts.map(effort => effort.id), ['high'])
   assert.equal(models.get(fakeB).reasoning.defaultEffort, 'high')
+  const listed = await h.adapter.listModels(PROVIDER_ID)
+  const listedA = listed.find(model => model.id === fakeA)
+  const listedB = listed.find(model => model.id === fakeB)
+  assert.deepEqual([listedA.name, listedA.description, 'badge' in listedA], ['Alpha', 'Real A description', false])
+  assert.deepEqual([listedB.name, listedB.description, 'badge' in listedB], ['Beta', undefined, false])
 
   // Choosing concrete fake A sets the first attempt. The requested effort is
   // honoured by a and, when a fails, by fallback b too because b supports it.

@@ -2,5 +2,5 @@ url: https://github.com/Side-Cloud/dsh-model-fuse
 name: Side-Cloud/dsh-model-fuse
 category: model
 description:
-  en: 'Hide selected chat models and combine others into a failover aggregate with native per-member fake models. Pick an aggregate per session from a separate composer selector without changing the default model; route by context window, image support and session affinity, cool failures at the right scope, continue after partial output, and guard image drafts with a session-level vision-model switch.'
-  zh: '隐藏部分聊天模型，并把多个模型组合为故障切换聚合：每位成员呈现为原生可选假模型，在聊天输入区独立选择本次会话使用的聚合且不修改默认模型；按上下文窗口、图片能力和会话粘性路由，按来源或成员冷却故障，在部分回答后自动续写；贴图遇到纯文本模型时给出提示并支持会话级换模型且保留草稿。'
+  en: 'Hide selected chat models and combine others into a failover aggregate with native per-member fake models named after the real models and grouped under their real providers (no aggregate prefixes or member badges). Pick an aggregate per session from a separate composer selector without changing the default model; configure each member''s reasoning levels individually, route by context window, image support and session affinity, cool failures at the right scope, continue after partial output, and guard image drafts with a session-level vision-model switch.'
+  zh: '隐藏部分聊天模型，并把多个模型组合为故障切换聚合：每位成员呈现为原生可选假模型，沿用真实模型名并按真实提供商原名分组，不带聚合前缀、思考强度后缀或成员徽标；在聊天输入区独立选择本次会话使用的聚合且不修改默认模型；可逐个成员配置思考强度，按上下文窗口、图片能力和会话粘性路由，按来源或成员冷却故障，在部分回答后自动续写；贴图遇到纯文本模型时给出提示并支持会话级换模型且保留草稿。'

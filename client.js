@@ -124,14 +124,29 @@ window.__ModuleLoader__.load({
       return DIRECTORY_FILTER.aggregates.find(row => row.id === aggregateId) || null
     }
 
+    /**
+     * Resolve a fake-model selection back to its enabled aggregate member.
+     * Raw DSH selections use provider "model-fuse"; the per-session directory
+     * view exposes fake models under their real provider instead, so accept
+     * either provider form when normalizing selection back to the host route.
+     */
+    function fakeMemberOf(selection) {
+      if (!selection || typeof selection !== 'object' || typeof selection.model !== 'string') return null
+      const aggregate = findFakeAggregate(selection.model)
+      if (!aggregate || aggregate.enabled === false || aggregate.members.length === 0) return null
+      const member = aggregate.members.find(item => item && item.fakeId === selection.model)
+      if (!member) return null
+      const pid = DIRECTORY_FILTER.providerId
+      if (selection.provider !== pid && selection.provider !== member.provider) return null
+      return { aggregate, member }
+    }
+
     function directoryModeOf(state) {
       const selected = (state && (state.pending || state.current)) || null
       if (!selected) return { kind: 'none', aggregate: null, selected: null }
-      if (selected.provider === DIRECTORY_FILTER.providerId) {
-        const aggregate = findFakeAggregate(selected.model)
-        if (aggregate && aggregate.enabled !== false && aggregate.members.length > 0) {
-          return { kind: 'aggregate', aggregate, selected }
-        }
+      const fake = fakeMemberOf(selected)
+      if (fake) {
+        return { kind: 'aggregate', aggregate: fake.aggregate, selected }
       }
       return { kind: 'none', aggregate: null, selected }
     }
@@ -148,19 +163,56 @@ window.__ModuleLoader__.load({
       const pid = DIRECTORY_FILTER.providerId
       const selected = (state.pending || state.current) || null
       const base = { ...state, failures: Array.isArray(state.failures) ? state.failures : [] }
-      if (selected && selected.provider === pid) {
-        const aggregate = findFakeAggregate(selected.model)
-        if (aggregate && aggregate.enabled !== false && aggregate.members.length > 0) {
-          const fuseGroup = groups.find(group => group && group.id === pid)
-          const allowed = new Set(aggregate.members.map(member => member.fakeId))
-          const models = fuseGroup && Array.isArray(fuseGroup.models)
-            ? fuseGroup.models.filter(model => allowed.has(model.id)) : []
-          const visibleGroup = fuseGroup ? { ...fuseGroup, models } : { id: pid, name: 'Model Fuse', models: [] }
-          return {
-            ...base,
-            groups: models.length > 0 ? [visibleGroup] : [],
-            routable: models.some(model => model.id === selected.model),
-          }
+      const activeFake = fakeMemberOf(selected)
+      if (activeFake) {
+        const aggregate = activeFake.aggregate
+        const allowed = new Set(aggregate.members.map(member => member.fakeId))
+        const fuseGroup = groups.find(group => group && group.id === pid)
+        const fakeModels = fuseGroup && Array.isArray(fuseGroup.models)
+          ? fuseGroup.models.filter(model => model && allowed.has(model.id)) : []
+        // Fake models keep the real provider's group identity and display name.
+        // A fake model's real provider is part of the aggregate definition, not
+        // of its visible catalog id, so map it here instead of adding a
+        // synthetic "Model Fuse" provider group to the picker.
+        const providerGroups = new Map()
+        const providerOrder = []
+        const ensureProvider = provider => {
+          if (!provider) return null
+          if (providerGroups.has(provider)) return providerGroups.get(provider)
+          const realGroup = groups.find(group => group && group.id === provider)
+          const row = realGroup
+            ? { ...realGroup, id: provider, name: realGroup.name || provider, models: [] }
+            : { id: provider, name: provider, models: [] }
+          providerGroups.set(provider, row)
+          providerOrder.push(provider)
+          return row
+        }
+        for (const group of groups) {
+          if (group && group.id && group.id !== pid) ensureProvider(group.id)
+        }
+        for (const model of fakeModels) {
+          const member = aggregate.members.find(item => item.fakeId === model.id)
+          if (!member) continue
+          const row = ensureProvider(member.provider)
+          if (row) row.models.push(model)
+        }
+        const visibleGroups = providerOrder
+          .map(provider => providerGroups.get(provider))
+          .filter(group => group && group.models.length > 0)
+        const mapSelection = selection => {
+          if (!selection || typeof selection !== 'object') return selection
+          const fake = fakeMemberOf(selection)
+          return fake ? { ...selection, provider: fake.member.provider } : selection
+        }
+        const current = mapSelection(base.current)
+        const pending = mapSelection(base.pending)
+        const displayed = pending || current
+        return {
+          ...base,
+          groups: visibleGroups,
+          current,
+          pending,
+          routable: Boolean(displayed) && directoryHasModel({ groups: visibleGroups }, displayed),
         }
       }
       const hidden = new Set(DIRECTORY_FILTER.hidden)
@@ -363,8 +415,12 @@ window.__ModuleLoader__.load({
               // Aggregate fake models are always switched for this session
               // only. Real models keep the host's native picker behavior
               // (including reasoning effort and subagent restrictions).
-              if (selection && selection.provider === DIRECTORY_FILTER.providerId) {
-                return selectDirectoryViaSession(target, sessionId, selection)
+              const fake = fakeMemberOf(selection)
+              if (fake || (selection && selection.provider === DIRECTORY_FILTER.providerId)) {
+                const normalized = fake
+                  ? { ...selection, provider: DIRECTORY_FILTER.providerId, model: fake.member.fakeId }
+                  : selection
+                return selectDirectoryViaSession(target, sessionId, normalized)
               }
               return target.select(selection)
             }
@@ -613,24 +669,24 @@ window.__ModuleLoader__.load({
 
     function selectionLabel(selection, state, inventory) {
       if (!selection || !selection.model) return ''
-      if (state && selection.provider === state.providerId) {
-        const aggregateId = aggregateIdOfFake(selection.model)
+      const fake = fakeMemberOf(selection)
+      const pid = state && state.providerId
+      if (fake || (state && selection.provider === pid)) {
+        const aggregateId = fake ? fake.aggregate.id : aggregateIdOfFake(selection.model)
         const stateRow = Array.isArray(state.aggregates)
           ? state.aggregates.find(item => item && item.id === aggregateId) : null
         const invRow = inventory && Array.isArray(inventory.aggregates)
           ? inventory.aggregates.find(item => item && item.id === aggregateId) : null
-        const providerName = (state.config && state.config.providerName) || PROVIDER_FALLBACK_NAME
-        const aggregateName = (stateRow && stateRow.name) || (invRow && invRow.name) || aggregateId
-        const member = [
+        const member = (fake && fake.member) || [
           ...((invRow && Array.isArray(invRow.members)) ? invRow.members : []),
           ...((stateRow && Array.isArray(stateRow.members)) ? stateRow.members : []),
         ].find(item => item && item.fakeId === selection.model) || null
-        if (!member) return `${providerName} · ${aggregateName}`
+        if (!member) return selection.model
         const group = inventory && Array.isArray(inventory.groups)
           ? inventory.groups.find(item => item && item.id === member.provider) : null
         const model = group && Array.isArray(group.models)
           ? group.models.find(item => item && item.id === member.model) : null
-        return `${providerName} · ${aggregateName} / ${model ? (model.name || model.id) : member.model}`
+        return `${group ? (group.name || group.id) : member.provider} · ${model ? (model.name || model.id) : member.model}`
       }
       const group = inventory && Array.isArray(inventory.groups)
         ? inventory.groups.find(item => item && item.id === selection.provider)
@@ -641,7 +697,24 @@ window.__ModuleLoader__.load({
       return `${group ? (group.name || group.id) : (selection.provider || '未知来源')} · ${model ? (model.name || model.id) : selection.model}`
     }
 
-    const PROVIDER_FALLBACK_NAME = 'Model Fuse'
+    /**
+     * The inventory puts effort metadata either at the top level (real
+     * providers: `{ reasoning: true, efforts: [...] }`) or nested under
+     * `reasoning` (some older snapshots/fixtures). The settings editor needs
+     * the per-model list in both shapes to offer independent checkboxes for
+     * each aggregate member.
+     */
+    function effortOptionsFor(inventory, provider, model) {
+      const group = inventory && Array.isArray(inventory.groups)
+        ? inventory.groups.find(item => item && item.id === provider) : null
+      const info = group && Array.isArray(group.models)
+        ? group.models.find(item => item && item.id === model) : null
+      const efforts = info
+        ? (Array.isArray(info.efforts) ? info.efforts
+          : (info.reasoning && typeof info.reasoning === 'object' && Array.isArray(info.reasoning.efforts) ? info.reasoning.efforts : []))
+        : []
+      return efforts.filter(effort => effort && typeof effort.id === 'string' && effort.id.length > 0)
+    }
 
     function ImageGuardDock(props) {
       const input = typeof props.useInput === 'function' ? props.useInput(s => s) : null
@@ -1059,12 +1132,7 @@ window.__ModuleLoader__.load({
           return { ...prev, members }
         })
         const remove = index => setEditing(prev => prev ? { ...prev, members: prev.members.filter((_, i) => i !== index) } : prev)
-        const effortOptionsOf = m => {
-          const group = inventory && inventory.groups ? inventory.groups.find(g => g.id === m.provider) : null
-          const info = group && Array.isArray(group.models) ? group.models.find(model => model.id === m.model) : null
-          const efforts = info && info.reasoning && Array.isArray(info.reasoning.efforts) ? info.reasoning.efforts : []
-          return efforts.filter(effort => effort && typeof effort.id === 'string')
-        }
+        const effortOptionsOf = m => effortOptionsFor(inventory, m.provider, m.model)
         const toggleMemberEffort = (index, effortId, checked) => setEditing(prev => {
           if (!prev) return prev
           const members = prev.members.map((member, i) => {
@@ -1083,7 +1151,7 @@ window.__ModuleLoader__.load({
             h('label', { className: 'mf-field' }, h('span', { className: 'mf-label' }, '显示名称'),
               h('input', { className: 'mf-input', value: editing.name, maxLength: 64, placeholder: '例如：主力模型池', disabled: busy, onChange: e => setEditing(prev => ({ ...prev, name: e.target.value })) })),
             h('label', { className: 'mf-field' }, h('span', { className: 'mf-label' }, '说明（可选）'),
-              h('input', { className: 'mf-input', value: editing.description, maxLength: 280, placeholder: '显示在模型选择器中的一句说明', disabled: busy, onChange: e => setEditing(prev => ({ ...prev, description: e.target.value })) })),
+              h('input', { className: 'mf-input', value: editing.description, maxLength: 280, placeholder: '仅用于在设置页标识这个聚合的一句说明', disabled: busy, onChange: e => setEditing(prev => ({ ...prev, description: e.target.value })) })),
             editing.members.length === 0
               ? h('div', { className: 'mf-empty', style: { padding: '16px' } }, '还没有成员。从下方添加真实的原厂模型，添加顺序就是使用顺序。')
               : h('div', { className: 'mf-list', role: 'list', 'aria-label': '聚合成员顺序' }, editing.members.map((m, index) => {
@@ -1125,7 +1193,7 @@ window.__ModuleLoader__.load({
         const pools = state.aggregates
         return h(React.Fragment, null,
           h('div', { className: 'mf-toolbar' },
-            h('span', { className: 'mf-muted mf-small' }, '一个聚合模型就是一个可选模型。选中它后，内部成员按设定顺序自动工作。'),
+            h('span', { className: 'mf-muted mf-small' }, '每个成员生成一个同名的假模型；在原生选择器里选择成员假模型指定首试成员，失败后按设定顺序自动切换。'),
             h('span', { className: 'mf-spacer' }),
             !editing ? h('button', { type: 'button', className: 'mf-btn mf-btn-primary', disabled: busy, onClick: startCreate }, '＋ 新建聚合模型') : null),
           editing ? renderAggregateEditor() : null,
@@ -1252,7 +1320,7 @@ window.__ModuleLoader__.load({
         rememberRealSelection, recalledRealSelection, fallbackRealSelection,
         migrateSessionDirectory, wrapDirectory, selectDirectoryViaSession, patchDirectoryFor, disposeDirectoryPatch,
         enabledAggregatesOf,
-        modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel,
+        modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel, effortOptionsFor,
         directoryView, updateDirectoryFilterState,
       },
       apply(ctx) {

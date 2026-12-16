@@ -258,7 +258,7 @@ test('image guard helpers match the host capability contract and exclude hidden 
   assert.ok(!keys.includes(JSON.stringify(['risk-provider', 'risk-v'])))
   assert.ok(!keys.some(key => JSON.parse(key)[0] === 'model-fuse'))
 
-  assert.equal(t.selectionLabel({ provider: 'model-fuse', model: 'pool-v--v' }, { ...state, config: { providerName: '模型聚合' } }, inventory), '模型聚合 · Vision Pool / V')
+  assert.equal(t.selectionLabel({ provider: 'model-fuse', model: 'pool-v--v' }, { ...state, config: { providerName: '模型聚合' } }, inventory), 'Vision Provider · V')
   assert.equal(t.selectionLabel(textSelection, state, inventory), 'Text Provider · Text Only')
   assert.equal(t.selectionLabel(null, state, inventory), '')
 })
@@ -274,48 +274,56 @@ test('per-session directory view shows only one aggregate mode or unhidden real 
   update([key('p', 'a'), key('p', 'b')], [
     { id: 'pool', name: 'Pool', enabled: true, members: [
       { provider: 'p', model: 'a', fakeId: 'pool--a' }, { provider: 'p', model: 'b', fakeId: 'pool--b' },
+      { provider: 'q', model: 'x', fakeId: 'pool--x' },
     ] },
     { id: 'off', name: 'Off', enabled: false, members: [{ provider: 'p', model: 'a', fakeId: 'off--a' }] },
   ])
   const base = {
     groups: [
       { id: 'p', name: 'P', models: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] },
-      { id: 'model-fuse', name: 'Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }, { id: 'off--a' }] },
+      { id: 'q', name: 'Q Real', models: [{ id: 'x' }] },
+      { id: 'model-fuse', name: 'Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }, { id: 'pool--x' }, { id: 'off--a' }] },
     ],
     failures: [],
   }
   const fakeSelection = { provider: 'model-fuse', model: 'pool--b' }
   const aggregateView = t.directoryView('s1', { ...base, current: fakeSelection })
-  assert.deepEqual(plain(aggregateView.groups.map(group => group.id)), ['model-fuse'])
+  // Fake models stay grouped under the real provider's own id and name.
+  assert.deepEqual(plain(aggregateView.groups.map(group => group.id)), ['p', 'q'])
+  assert.deepEqual(plain(aggregateView.groups.map(group => group.name)), ['P', 'Q Real'])
   assert.deepEqual(plain(aggregateView.groups[0].models.map(model => model.id)), ['pool--a', 'pool--b'])
+  assert.deepEqual(plain(aggregateView.groups[1].models.map(model => model.id)), ['pool--x'])
+  assert.deepEqual(plain(aggregateView.current), { provider: 'p', model: 'pool--b' })
   assert.equal(aggregateView.routable, true)
-  assert.equal(aggregateView.groups.some(group => group.id === 'p'), false)
+  assert.equal(aggregateView.groups.some(group => group.id === 'model-fuse'), false)
   // Selecting a fake model of a disabled aggregate is not aggregate mode:
   // nothing from model-fuse is shown and the "none" real-model rules apply.
   const otherFake = t.directoryView('s1', { ...base, current: { provider: 'model-fuse', model: 'off--a' } })
-  assert.deepEqual(plain(otherFake.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(otherFake.groups.map(group => group.id)), ['p', 'q'])
   assert.deepEqual(plain(otherFake.groups[0].models.map(model => model.id)), ['c'])
   assert.equal(otherFake.routable, false)
 
   // "None" mode: hidden removes only non-current real models, and never keeps
   // the aggregate section around, even if another aggregate is enabled.
   const noneCurrentHidden = t.directoryView('s2', { ...base, current: { provider: 'p', model: 'a' } })
-  assert.deepEqual(plain(noneCurrentHidden.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(noneCurrentHidden.groups.map(group => group.id)), ['p', 'q'])
   assert.deepEqual(plain(noneCurrentHidden.groups[0].models.map(model => model.id)), ['a', 'c'])
   assert.equal(noneCurrentHidden.routable, true)
   assert.equal(noneCurrentHidden.groups.find(group => group.id === 'p').models.some(model => model.id === 'b'), false)
+  assert.deepEqual(plain(noneCurrentHidden.groups[1].models.map(model => model.id)), ['x'])
   const noneCurrentVisible = t.directoryView('s3', { ...base, current: { provider: 'p', model: 'c' } })
   assert.deepEqual(plain(noneCurrentVisible.groups[0].models.map(model => model.id)), ['c'])
 
   // Pending selection (switch in flight) drives the view like the current one.
   const pendingAggregate = t.directoryView('s4', { ...base, current: { provider: 'p', model: 'c' }, pending: fakeSelection })
-  assert.deepEqual(plain(pendingAggregate.groups.map(group => group.id)), ['model-fuse'])
+  assert.deepEqual(plain(pendingAggregate.groups.map(group => group.id)), ['p', 'q'])
+  assert.deepEqual(plain(pendingAggregate.pending), { provider: 'p', model: 'pool--b' })
 
   // Disabling/deleting every aggregate restores hidden filtering for "none";
   // a stale fake-model current selection has no aggregate section to show.
   update([key('p', 'a')], [])
   const noAggregates = t.directoryView('s5', { ...base, current: { provider: 'model-fuse', model: 'pool--a' } })
-  assert.deepEqual(plain(noAggregates.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(noAggregates.groups.map(group => group.id)), ['p', 'q'])
   assert.deepEqual(plain(noAggregates.groups[0].models.map(model => model.id)), ['b', 'c'])
   assert.equal(noAggregates.routable, false)
 })
@@ -359,7 +367,7 @@ test('fake model helpers use the aggregate member identity for capability labels
   const candidates = t.imageSwitchCandidates(state, inventory, selection)
   assert.deepEqual(JSON.parse(JSON.stringify(candidates.map(item => [item.provider, item.model]))), [['p', 'b']])
   assert.equal(candidates.some(item => item.provider === 'model-fuse'), false)
-  assert.equal(t.selectionLabel(selection, state, inventory), 'Model Fuse · Pool / Beta')
+  assert.equal(t.selectionLabel(selection, state, inventory), 'Real Provider · Beta')
 })
 
 test('session directory selection keeps native store transitions and reports typed failures', async () => {
@@ -469,15 +477,26 @@ test('wrapped directory replaces the store, forwards native transitions and swit
       base.set({ current: { provider: body.provider, model: body.model }, status: 'ready', pending: null })
       return jsonResponse({ ok: true, selected: { provider: body.provider, model: body.model } })
     }
-    const result = await wrapped.select({ provider: 'model-fuse', model: 'pool--b', reasoningEffort: 'high' })
+    // The view exposes fake models under their real provider; selection must
+    // normalize that provider back to the host's model-fuse route.
+    const result = await wrapped.select({ provider: 'p', model: 'pool--b', reasoningEffort: 'high' })
     assert.equal(result.ok, true)
     assert.deepEqual(requests, [{ sessionId: 's1', provider: 'model-fuse', model: 'pool--b', reasoningEffort: 'high' }])
     assert.equal(nativeSelects.length, 0, 'fake members never call the native save-default selector')
-    assert.deepEqual(plain(wrapped.store.getSnapshot().current), { provider: 'model-fuse', model: 'pool--b' })
-    assert.deepEqual(plain(wrapped.store.getSnapshot().groups.map(group => group.id)), ['model-fuse'])
+    assert.deepEqual(plain(wrapped.store.getSnapshot().current), { provider: 'p', model: 'pool--b' })
+    assert.deepEqual(plain(wrapped.store.getSnapshot().groups.map(group => group.id)), ['p'])
+    assert.equal(wrapped.store.getSnapshot().groups[0].name, 'P')
     assert.deepEqual(plain(wrapped.store.getSnapshot().groups[0].models.map(model => model.id)), ['pool--a', 'pool--b'])
     assert.equal(wrapped.store.getSnapshot().status, 'ready')
     assert.equal(wrapped.store.getSnapshot().pending, null)
+
+    // Raw host-shaped selections keep working too (e.g. older callers using
+    // provider "model-fuse").
+    const rawShaped = await wrapped.select({ provider: 'model-fuse', model: 'pool--a' })
+    assert.equal(rawShaped.ok, true)
+    assert.deepEqual(requests[1], { sessionId: 's1', provider: 'model-fuse', model: 'pool--a' })
+    assert.equal(nativeSelects.length, 0)
+    assert.deepEqual(plain(wrapped.store.getSnapshot().current), { provider: 'p', model: 'pool--a' })
 
     const realResult = await wrapped.select({ provider: 'p', model: 'b' })
     assert.equal(realResult.ok, true)
@@ -601,4 +620,26 @@ test('plugin snapshot reads only state and inventory, and aggregate state update
   assert.equal(events[0].type, 'model-fuse:state')
   assert.equal(events[0].detail.aggregates.length, 2)
   assert.deepEqual(plain(t.directoryView('s1', { current: null, groups: snapshot.inventory.groups }).groups.map(group => group.id)), ['p'])
+})
+
+test('member effort options come from the real model inventory in both flat and nested shapes', () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const inventory = {
+    groups: [{
+      id: 'p', name: 'Provider P',
+      models: [
+        { id: 'a', name: 'A', reasoning: true, efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+        { id: 'b', name: 'B', reasoning: { efforts: [{ id: 'medium', name: 'Medium' }] } },
+        { id: 'c', name: 'C', reasoning: true, efforts: [] },
+        { id: 'd', name: 'D' },
+      ],
+    }],
+  }
+  assert.deepEqual(plain(t.effortOptionsFor(inventory, 'p', 'a').map(effort => [effort.id, effort.name])), [['low', 'Low'], ['high', 'High']])
+  assert.deepEqual(plain(t.effortOptionsFor(inventory, 'p', 'b').map(effort => effort.id)), ['medium'])
+  assert.deepEqual(plain(t.effortOptionsFor(inventory, 'p', 'c')), [])
+  assert.deepEqual(plain(t.effortOptionsFor(inventory, 'p', 'd')), [])
+  assert.deepEqual(plain(t.effortOptionsFor(inventory, 'missing', 'a')), [])
+  assert.deepEqual(plain(t.effortOptionsFor(null, 'p', 'a')), [])
 })

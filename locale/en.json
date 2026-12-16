@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Fuse",
-    "description": "Hide selected models from the chat model picker and combine others into a failover aggregate. Pick the aggregate for each session from a separate composer selector without changing the global default; cool risk, rate-limit, timeout and quota failures at the right scope, switch automatically, and continue a partial answer in the same conversation."
+    "description": "Hide selected models from the chat model picker and combine others into a failover aggregate. Each member appears as a fake model with the real model's own name, grouped under its real provider's original name with no aggregate prefix, effort suffix or member badge; configure each member's thinking levels individually. Pick the aggregate for each session from a separate composer selector without changing the global default; cool risk, rate-limit, timeout and quota failures at the right scope, switch automatically, and continue a partial answer in the same conversation."
   }
 }

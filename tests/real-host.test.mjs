@@ -191,8 +191,10 @@ test('real DSH: each aggregate member is a native fake model; real groups stay c
   const fakeB = fakeModelId(id, { provider: 'our-free-model', model: 'free-b' })
   const fakePro = fakeModelId(id, { provider: 'premium', model: 'pro' })
   assert.deepEqual(fusedGroup.models.map(m => m.id), [fakeA, fakeB, fakePro])
-  assert.equal(fusedGroup.models[0].name, 'Main Pool · Free A')
-  assert.equal(fusedGroup.models[2].name, 'Main Pool · Premium Pro')
+  assert.equal(fusedGroup.models[0].name, 'Free A')
+  assert.equal(fusedGroup.models[2].name, 'Premium Pro')
+  assert.equal('badge' in fusedGroup.models[0], false)
+  assert.equal(fusedGroup.models[0].name.includes('Main Pool'), false)
   // Hidden real members are still members of the aggregate; hiding is only a
   // "none" mode concern and must not remove fake models from the picker.
   assert.equal(fusedGroup.models.some(m => m.name.includes('Free B')), true)
@@ -428,12 +430,29 @@ test('real DSH: fake models expose only aggregate-configured efforts and the eff
 
   const catalog = await fuse.nativeCatalog()
   const fakeModels = new Map(catalog.groups.find(group => group.id === PROVIDER_ID).models.map(model => [model.id, model]))
+  // Fake models are named exactly like their real member and never carry an
+  // aggregate prefix, an effort suffix or an aggregate-member badge.
+  assert.equal(fakeModels.get(fakeA).name, 'A')
+  assert.equal(fakeModels.get(fakeB).name, 'B')
+  assert.equal(fakeModels.get(fakeA).description, undefined)
+  assert.equal('badge' in fakeModels.get(fakeA), false)
+  assert.equal('badge' in fakeModels.get(fakeB), false)
   // a allows low/high (its real default medium is not allowed, so the first
   // allowed effort in real order is advertised); b allows only high.
   assert.deepEqual(fakeModels.get(fakeA).reasoning.efforts.map(item => item.id), ['low', 'high'])
+  assert.deepEqual(fakeModels.get(fakeA).reasoning.efforts.map(item => item.name), ['Low', 'High'])
   assert.equal(fakeModels.get(fakeA).reasoning.defaultEffort, 'low')
   assert.deepEqual(fakeModels.get(fakeB).reasoning.efforts.map(item => item.id), ['high'])
   assert.equal(fakeModels.get(fakeB).reasoning.defaultEffort, 'high')
+
+  // The settings page reads effort names from the plugin inventory too, not
+  // just ids, so each member's independent effort checkboxes are readable.
+  const inventory = await fuse.call('GET', '/inventory')
+  assert.equal(inventory.status, 200)
+  const inventoryA = inventory.body.groups.find(group => group.id === 'p1').models.find(model => model.id === 'a')
+  assert.deepEqual(inventoryA.efforts.map(item => [item.id, item.name, item.label]), [
+    ['low', 'Low', 'Low'], ['medium', 'Medium', 'Medium'], ['high', 'High', 'High'],
+  ])
 
   const before = await fuse.call('GET', `/preview?sessionId=session-effort&model=${encodeURIComponent(fakeB)}`)
   assert.equal(before.status, 200, JSON.stringify(before.body))
