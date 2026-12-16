@@ -44,14 +44,22 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
   })
   const source = Object.keys(providers)[0]
   await root.plugin(LlmRuntime)
+  const defaultSaves = []
   class DefaultModel extends Service {
     static inject = ['llm']
     constructor(ctx) { super(ctx, 'agentDefaultModel') }
     currentSelection() { return { provider: source, model: providers[source][0].id } }
-    async saveSelection() {}
+    async saveSelection(selection) { defaultSaves.push(selection) }
   }
   await root.plugin(DefaultModel)
   await root.plugin(ModelController)
+  const agents = new Map()
+  await root.plugin({
+    name: 'test-agents',
+    apply(ctx) {
+      ctx.provide('agents', { get: sessionId => agents.get(sessionId) ?? null })
+    },
+  })
   let route = null
   await root.plugin({
     name: 'test-webserver',
@@ -119,6 +127,7 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
   })
   return {
     root, fiber, call, calls, temp,
+    agents, defaultSaves,
     stateFile: path.join(temp, 'model-fuse', 'state.json'),
     async nativeCatalog() { return root.modelController.catalog() },
     async nativeStream(model, options = {}) {
@@ -452,4 +461,78 @@ test('real DSH: fake models expose only aggregate-configured efforts and the eff
   // not advertise to that fake model's advertised default; b advertises high.
   await fuse.nativeStream(fakeB, { sessionId: 'session-effort', reasoningEffort: 'medium' })
   assert.deepEqual([fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['b', 'high'])
+})
+
+test('real DSH: session-model switches one live conversation, validates targets and never saves the default', hostRuntime, async t => {
+  const fuse = await boot(t, {
+    p1: [
+      { id: 'a', name: 'A', reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } },
+      { id: 'b', name: 'B' },
+    ],
+  })
+  const created = await fuse.call('POST', '/aggregates', { aggregate: {
+    name: 'Live Pool',
+    members: [{ provider: 'p1', model: 'a', efforts: ['low', 'high'] }, { provider: 'p1', model: 'b' }],
+  } })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const id = created.body.aggregate.id
+  const fakeA = fakeModelId(id, { provider: 'p1', model: 'a' })
+  const fakeB = fakeModelId(id, { provider: 'p1', model: 'b' })
+  const selections = []
+  fuse.agents.set('live-1', {
+    model: {
+      select(selection) { selections.push(JSON.parse(JSON.stringify(selection))) },
+    },
+  })
+
+  const missing = await fuse.call('POST', '/session-model', { sessionId: 'live-1', provider: PROVIDER_ID })
+  assert.equal(missing.status, 400)
+  assert.equal(missing.body.error.code, 'INVALID_SESSION')
+  const invalidFake = await fuse.call('POST', '/session-model', { sessionId: 'live-1', provider: PROVIDER_ID, model: 'missing' })
+  assert.equal(invalidFake.status, 400)
+  assert.equal(invalidFake.body.error.code, 'INVALID_SESSION_TARGET')
+  const invalidReal = await fuse.call('POST', '/session-model', { sessionId: 'live-1', provider: 'p1', model: 'missing' })
+  assert.equal(invalidReal.status, 400)
+  assert.equal(invalidReal.body.error.code, 'INVALID_SESSION_TARGET')
+  const offline = await fuse.call('POST', '/session-model', { sessionId: 'not-loaded', provider: PROVIDER_ID, model: fakeA })
+  assert.equal(offline.status, 409)
+  assert.equal(offline.body.error.code, 'SESSION_NOT_LIVE')
+  const unselectable = new Map([['frozen', { model: {} }]])
+  fuse.agents.set('frozen', unselectable.get('frozen'))
+  const frozen = await fuse.call('POST', '/session-model', { sessionId: 'frozen', provider: PROVIDER_ID, model: fakeA })
+  assert.equal(frozen.status, 409)
+  assert.equal(frozen.body.error.code, 'SESSION_NOT_LIVE')
+  assert.equal(selections.length, 0)
+
+  const pickedFake = await fuse.call('POST', '/session-model', {
+    sessionId: 'live-1', provider: PROVIDER_ID, model: fakeA, reasoningEffort: '  high  ',
+  })
+  assert.equal(pickedFake.status, 200, JSON.stringify(pickedFake.body))
+  assert.equal(pickedFake.body.ok, true)
+  assert.deepEqual(pickedFake.body.selected, { provider: PROVIDER_ID, model: fakeA, reasoningEffort: 'high' })
+  assert.deepEqual(selections, [{ provider: PROVIDER_ID, model: fakeA, reasoningEffort: 'high' }])
+
+  const pickedFakeNoEffort = await fuse.call('POST', '/session-model', { sessionId: 'live-1', provider: PROVIDER_ID, model: fakeB })
+  assert.equal(pickedFakeNoEffort.status, 200, JSON.stringify(pickedFakeNoEffort.body))
+  assert.deepEqual(pickedFakeNoEffort.body.selected, { provider: PROVIDER_ID, model: fakeB })
+
+  const pickedReal = await fuse.call('POST', '/session-model', { sessionId: 'live-1', provider: 'p1', model: 'b' })
+  assert.equal(pickedReal.status, 200, JSON.stringify(pickedReal.body))
+  assert.deepEqual(pickedReal.body.selected, { provider: 'p1', model: 'b' })
+  assert.deepEqual(selections, [
+    { provider: PROVIDER_ID, model: fakeA, reasoningEffort: 'high' },
+    { provider: PROVIDER_ID, model: fakeB },
+    { provider: 'p1', model: 'b' },
+  ])
+  // A model switch is metadata only: it sends no upstream call and, most
+  // importantly, never writes the global default selection.
+  assert.equal(fuse.calls.length, 0)
+  assert.deepEqual(fuse.defaultSaves, [])
+
+  // The conversation's selected fake model still picks its configured first
+  // member on the next turn.
+  const answer = await fuse.nativeStream(fakeA, { sessionId: 'live-1', reasoningEffort: 'high' })
+  assert.equal(answer.at(-1).reason.kind, 'stop', JSON.stringify(answer))
+  assert.deepEqual([fuse.calls.at(-1).provider, fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['p1', 'a', 'high'])
+  assert.deepEqual(fuse.defaultSaves, [])
 })

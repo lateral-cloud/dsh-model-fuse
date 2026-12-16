@@ -15,7 +15,7 @@ import { FuseLlmAdapter } from './lib/adapter.js'
 import { presentCatalog } from './lib/catalog.js'
 import { Continuations } from './lib/continuation.js'
 import { createApi } from './lib/http.js'
-import { fakeModelId } from './lib/fakes.js'
+import { fakeModelId, resolveFakeRoute } from './lib/fakes.js'
 
 export const name = 'model-fuse'
 export const inject = ['llm']
@@ -121,6 +121,68 @@ export function apply(ctx, config = {}) {
   const continuations = new Continuations({
     ctx, store, adapter, logger,
   })
+  let agentsService = null
+  try {
+    ctx.inject(['agents'], scope => {
+      agentsService = scope.agents ?? scope.get?.('agents') ?? null
+    })
+  } catch { /* the agents service is preferred, not required for routing */ }
+  const agentsOf = () => {
+    try {
+      if (agentsService && typeof agentsService.get === 'function') return agentsService
+      const fromScope = typeof ctx.get === 'function' ? ctx.get('agents') : null
+      if (fromScope && typeof fromScope.get === 'function') return fromScope
+      return ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents : null
+    } catch { return null }
+  }
+  /**
+   * Session-scoped model switch used by the Settings selector and the native
+   * picker for aggregate member models. Unlike remote.session.selectModel it
+   * only records `model/selection` on the live Agent; it deliberately never
+   * calls agentDefaultModel.saveSelection, so one conversation cannot change
+   * the default model used by future conversations.
+   */
+  const selectSessionModel = async ({ sessionId, provider, model, reasoningEffort }) => {
+    const effort = typeof reasoningEffort === 'string' && reasoningEffort.trim().length > 0
+      ? reasoningEffort.trim().slice(0, 128) : undefined
+    let selection
+    if (provider === PROVIDER_ID) {
+      const route = resolveFakeRoute(store.snapshot(), model)
+      if (!route) {
+        const error = new Error('这个聚合模型不存在、已停用或成员已被移除。')
+        error.status = 400
+        error.code = 'INVALID_SESSION_TARGET'
+        throw error
+      }
+      selection = { provider: PROVIDER_ID, model: route.fakeId, ...(effort ? { reasoningEffort: effort } : {}) }
+    } else {
+      let models = null
+      try { models = await ctx.llm.listModels(provider) } catch { models = null }
+      if (!Array.isArray(models) || !models.some(row => row && row.id === model)) {
+        const error = new Error('目标真实模型当前不可用。')
+        error.status = 400
+        error.code = 'INVALID_SESSION_TARGET'
+        throw error
+      }
+      selection = { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+    }
+    const agents = agentsOf()
+    const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null
+    if (!agent) {
+      const error = new Error('当前会话尚未加载，请先刷新页面或发送一条消息后再切换模型。')
+      error.status = 409
+      error.code = 'SESSION_NOT_LIVE'
+      throw error
+    }
+    if (!agent.model || typeof agent.model.select !== 'function') {
+      const error = new Error('当前会话暂时无法切换模型。')
+      error.status = 409
+      error.code = 'SESSION_NOT_LIVE'
+      throw error
+    }
+    agent.model.select(selection)
+    return selection
+  }
   let registration = null
   try {
     registration = ctx.llm.registerAdapter([PROVIDER_ID], adapter)
@@ -207,7 +269,7 @@ export function apply(ctx, config = {}) {
   continuations.attach()
   ctx.effect(() => () => continuations.dispose(), 'model-fuse: automatic continuation')
 
-  const api = createApi({ store, adapter, about, refreshCatalog, logger })
+  const api = createApi({ store, adapter, about, refreshCatalog, logger, selectSessionModel })
   ctx.inject(['webServer'], scoped => {
     scoped.effect(() => scoped.webServer.register({
       kind: 'prefix', path: BASE, auth: 'required',

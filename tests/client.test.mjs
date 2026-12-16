@@ -31,9 +31,17 @@ function loadClient() {
       return { tagName, id: '', textContent: '', parentNode: null }
     },
   }
+  const storage = new Map()
+  const localStorage = {
+    getItem: key => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => { storage.set(key, String(value)) },
+    removeItem: key => { storage.delete(key) },
+    clear: () => { storage.clear() },
+  }
   const sandbox = {
     window: { __ModuleLoader__: { load(def) { definition = def } } },
     document,
+    localStorage,
     navigator: { language: 'zh-CN' },
     console,
     setTimeout,
@@ -74,7 +82,34 @@ function jsonResponse(body, status = 200) {
   return { ok: status >= 200 && status < 300, status, json: async () => body }
 }
 
-test('client bundle parses, registers the settings page and model menu slots', () => {
+function memoryStore(initial) {
+  let snapshot = { ...initial }
+  const listeners = new Set()
+  const emit = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    set(next) {
+      snapshot = { ...snapshot, ...next }
+      emit()
+    },
+    update(updater) {
+      const draft = { ...snapshot }
+      updater(draft)
+      snapshot = draft
+      emit()
+    },
+  }
+}
+
+const plain = value => JSON.parse(JSON.stringify(value))
+
+test('client bundle parses, registers settings plus independent aggregate and image guard docks, with no quota UI', () => {
   const { exported, styles } = loadClient()
   const registered = []
   const ctx = {
@@ -100,151 +135,51 @@ test('client bundle parses, registers the settings page and model menu slots', (
   }
   exported.apply(ctx)
   const names = registered.map(item => item.options.name).sort()
-  assert.deepEqual(names, ['conversation.input.dock', 'conversation.input.model.options', 'conversation.input.model.pane', 'settings.section'])
-  const entry = registered.find(item => item.options.name === 'conversation.input.model.options')
-  const pane = registered.find(item => item.options.name === 'conversation.input.model.pane')
-  const dock = registered.find(item => item.options.name === 'conversation.input.dock')
-  assert.equal(entry.options.id, 'model-fuse-quota')
-  assert.equal(pane.options.key, 'model-fuse-quota')
-  assert.equal(dock.options.id, 'model-fuse-image-guard')
-  assert.equal(typeof dock.options.inject, 'function')
-  assert.ok(styles.some(node => node.id === 'model-fuse-quota-menu-style'))
-
-  const opened = []
-  let vnode = entry.component({ openPane: target => opened.push(target) })
-  while (typeof vnode.type === 'function') vnode = vnode.type(vnode.props)
-  assert.equal(vnode.type, 'button')
-  assert.equal(vnode.props['data-model-menu-pane'], 'model-fuse-quota')
-  assert.equal(vnode.props.role, 'menuitem')
-  vnode.props.onClick()
-  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [{ key: 'model-fuse-quota', title: '模型与剩余额度' }])
+  assert.deepEqual(names, ['conversation.input.dock', 'conversation.input.dock', 'settings.section'])
+  const docks = registered.filter(item => item.options.name === 'conversation.input.dock')
+  const guard = docks.find(item => item.options.id === 'model-fuse-image-guard')
+  const aggregate = docks.find(item => item.options.id === 'model-fuse-aggregate-selector')
+  assert.ok(guard, 'image guard dock is registered')
+  assert.ok(aggregate, 'independent aggregate selector dock is registered')
+  assert.equal(typeof guard.options.inject, 'function')
+  assert.equal(typeof aggregate.options.inject, 'function')
+  assert.equal(typeof aggregate.component, 'function')
+  const injected = aggregate.options.inject('session-1')
+  assert.equal(injected.sessionId, 'session-1')
+  assert.equal(typeof injected.switchSessionModel, 'function')
+  assert.equal(typeof guard.options.inject('session-1').sessionId, 'string')
+  assert.ok(styles.some(node => node.id === 'model-fuse-dock-style'), 'dock styles are installed')
+  assert.equal(registered.some(item => String(item.options.id).includes('quota')), false, 'no quota slot remains')
+  assert.equal(registered.some(item => String(item.options.name).includes('model.options') || String(item.options.name).includes('model.pane')), false, 'native model menu is left to the host')
 })
 
-test('quota helpers normalize percentage windows, credits and the current aggregate member', () => {
-  const { exported } = loadClient()
-  assert.ok(exported.__test, 'client exposes pure helpers for tests')
-  const t = exported.__test
-  const accounts = t.normalizeOfmAccounts({
-    accounts: [
-      {
-        id: 'acc-1', provider: 'codex', label: 'work', enabled: true,
-        quota: {
-          status: 'ready',
-          windows: [{ id: 'five_hour', name: '5h', kind: 'five_hour', remainingPercent: 64, resetsAt: '2026-12-16T20:00:00Z' }],
-        },
-      },
-      { id: 'acc-2', provider: 'claude', enabled: false, quota: { windows: [{ id: 'weekly', remainingPercent: 20 }] } },
-      { id: 'acc-3', provider: 'api', enabled: true, quota: { windows: [] } },
-      { id: 'acc-4', provider: 'gemini', enabled: true, quota: { status: 'unknown', windows: [] } },
-    ],
-  })
-  assert.equal(accounts.length, 2)
-  assert.equal(accounts[0].quota.windows[0].remainingPercent, 64)
-  assert.equal(accounts[1].quota.status, 'unknown')
-
-  const credits = t.normalizeWorkBuddy({
-    credits: { total: 12, expiringSoon: 2, packages: [{ packageName: '体验包', remain: 7, size: 20, monthly: true }] },
-  })
-  const plain = value => JSON.parse(JSON.stringify(value))
-  assert.deepEqual(plain(credits), {
-    total: 12, expiringSoon: 2, source: 'credits',
-    packages: [{ name: '体验包', remain: 7, size: 20, monthly: true }],
-  })
-  const pool = t.normalizeWorkBuddy({
-    pool: { accounts: [{ credits: 5, expiringSoon: 1 }, { credits: 7, expiringSoon: 0 }] },
-  })
-  assert.equal(pool.total, 12)
-  assert.equal(pool.source, 'pool')
-  assert.equal(t.normalizeWorkBuddy({ credits: {} }), null)
-
-  const state = {
-    providerId: 'model-fuse',
-    aggregates: [{ id: 'fuse-1', active: { provider: 'deepseek', model: 'chat' } }],
-  }
-  const inventory = {
-    groups: [
-      { id: 'model-fuse', name: '模型聚合', models: [{ id: 'fuse-1', name: 'Fuse 快速' }] },
-      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'DeepSeek Chat' }] },
-    ],
-  }
-  const info = t.currentModelInfo({ provider: 'model-fuse', model: 'fuse-1' }, state, inventory)
-  assert.equal(info.providerName, '模型聚合')
-  assert.equal(info.modelName, 'Fuse 快速')
-  assert.equal(info.actual.modelName, 'DeepSeek Chat')
-  assert.equal(info.actual.providerName, 'DeepSeek')
-  assert.equal(t.currentModelInfo(null, state, inventory), null)
-})
-
-test('quota snapshot combines balances, percentage windows and WorkBuddy credits independently', async () => {
+test('session model requests post only to the session endpoint and carry reasoning effort', async () => {
   const { exported, sandbox } = loadClient()
   const t = exported.__test
-  sandbox.fetch = async url => {
-    const target = String(url)
-    if (target === '/api/model-fuse/state') return jsonResponse({ ok: true, providerId: 'model-fuse', aggregates: [] })
-    if (target === '/api/model-fuse/inventory') return jsonResponse({ ok: true, groups: [] })
-    if (target === '/api/our-free-model/subscriptions') {
-      return jsonResponse({
-        accounts: [{ id: 'acc', provider: 'codex', label: 'work', enabled: true, quota: { status: 'ready', windows: [{ id: 'five_hour', remainingPercent: 55 }] } }],
-      })
-    }
-    if (target.startsWith('/plugins/dsh-connect-workbuddy/usage')) {
-      return jsonResponse({ credits: { total: 9, expiringSoon: 0, packages: [] } })
-    }
-    throw new Error(`unexpected fetch: ${target}`)
+  const calls = []
+  sandbox.fetch = async (url, init) => {
+    calls.push({ url: String(url), init })
+    return jsonResponse({ ok: true, selected: { provider: 'model-fuse', model: 'pool--a', reasoningEffort: 'high' } })
   }
-  const services = {
-    remote: {
-      account: {
-        getBalance: async info => {
-          assert.equal(info.version, '1.0')
-          assert.equal(typeof info.timezoneOffsetSeconds, 'number')
-          return {
-            ok: true,
-            value: {
-              status: 'ready',
-              value: [{ currency: 'CNY', balance: '12.30' }],
-              bonusWallets: [{ currency: 'CNY', balance: '2' }],
-            },
-          }
-        },
-      },
-    },
-    version: '1.0',
-  }
-  const snapshot = await t.loadQuotaSnapshot(services)
-  assert.equal(snapshot.deepseek.ok, true)
-  assert.equal(snapshot.deepseek.value.wallets[0].balance, '12.30')
-  assert.equal(snapshot.deepseek.value.bonus[0].balance, '2')
-  assert.equal(snapshot.ofm.ok, true)
-  assert.equal(snapshot.ofm.value[0].quota.windows[0].remainingPercent, 55)
-  assert.equal(snapshot.workbuddy.ok, true)
-  assert.equal(snapshot.workbuddy.value.total, 9)
-  assert.equal(snapshot.state.providerId, 'model-fuse')
-})
+  const selected = await t.requestSessionModel('session-1', { provider: 'model-fuse', model: 'pool--a', reasoningEffort: 'high' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, '/api/model-fuse/session-model')
+  assert.equal(calls[0].init.method, 'POST')
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    sessionId: 'session-1', provider: 'model-fuse', model: 'pool--a', reasoningEffort: 'high',
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(selected)), { provider: 'model-fuse', model: 'pool--a', reasoningEffort: 'high' })
 
-test('missing optional quota plugins only degrade their own section', async () => {
-  const { exported, sandbox } = loadClient()
-  const t = exported.__test
-  sandbox.fetch = async url => {
-    const target = String(url)
-    if (target === '/api/model-fuse/state') return jsonResponse({ ok: true, providerId: 'model-fuse', aggregates: [] })
-    if (target === '/api/model-fuse/inventory') return jsonResponse({ ok: true, groups: [] })
-    if (target === '/api/our-free-model/subscriptions') return jsonResponse({ error: { message: 'not found' } }, 404)
-    if (target.startsWith('/plugins/dsh-connect-workbuddy/usage')) return jsonResponse({ credits: { total: 4 } })
-    throw new Error(`unexpected fetch: ${target}`)
-  }
-  const services = {
-    remote: { account: { getBalance: async () => ({ ok: true, value: null }) } },
-    version: '1.0',
-  }
-  const snapshot = await t.loadQuotaSnapshot(services)
-  assert.equal(snapshot.deepseek.ok, true)
-  assert.equal(snapshot.deepseek.value.unauthenticated, true)
-  assert.equal(snapshot.ofm.ok, false)
-  assert.match(snapshot.ofm.message, /未安装|不可用/)
-  assert.equal(snapshot.workbuddy.ok, true)
-  assert.equal(snapshot.workbuddy.value.total, 4)
-  assert.equal(snapshot.deepseek.ok && snapshot.workbuddy.ok, true)
+  calls.length = 0
+  await t.requestSessionModel('session-2', { provider: 'p', model: 'm', reasoningEffort: '  ' })
+  assert.deepEqual(JSON.parse(calls[0].init.body), { sessionId: 'session-2', provider: 'p', model: 'm' })
+
+  sandbox.fetch = async () => jsonResponse({ error: { code: 'SESSION_NOT_LIVE', message: '会话已结束' } }, 409)
+  await assert.rejects(() => t.requestSessionModel('session-3', { provider: 'p', model: 'm' }), error => {
+    assert.equal(error.code, 'SESSION_NOT_LIVE')
+    assert.equal(error.status, 409)
+    return true
+  })
 })
 
 test('image guard helpers match the host capability contract and exclude hidden or held members', () => {
@@ -328,32 +263,6 @@ test('image guard helpers match the host capability contract and exclude hidden 
   assert.equal(t.selectionLabel(null, state, inventory), '')
 })
 
-test('effort helpers describe aggregate-defined thinking options and fake-model previews', () => {
-  const { exported } = loadClient()
-  const t = exported.__test
-  const reasoning = {
-    defaultEffort: 'medium',
-    efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
-  }
-  assert.equal(t.effortName(reasoning, 'high'), 'High')
-  assert.equal(t.effortName(reasoning, 'missing'), null)
-  assert.equal(t.effortName(null, 'high'), null)
-  assert.equal(t.effortSummary(reasoning, null), '可选思考强度：Low / Medium / High（聚合定义）')
-  assert.equal(t.effortSummary(reasoning, 'high'), '可选思考强度：Low / Medium / High（聚合定义）')
-  assert.equal(t.effortSummary(reasoning, 'missing'), '可选思考强度：Low / Medium / High（聚合定义）')
-  assert.equal(t.effortSummary({ efforts: [{ id: 'low', name: 'Low' }] }, null), '可选思考强度：Low（聚合定义）')
-  assert.equal(t.effortSummary(null, null), '')
-
-  const next = { provider: 'p1', model: 'a', name: 'A', providerName: 'Provider 1', reasoning, selectedEffort: 'high' }
-  const preview = { aggregates: [{ id: 'pool', next }] }
-  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'pool' }), next)
-  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'pool--1-a' }), next)
-  assert.equal(t.previewNextOf(preview, { provider: 'other', model: 'pool' }), null)
-  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'missing' }), null)
-  assert.equal(t.previewNextOf({ aggregates: [{ id: 'down', next: null }] }, { provider: 'model-fuse', model: 'down' }), null)
-  assert.equal(t.previewNextOf(null, { provider: 'model-fuse', model: 'pool' }), null)
-})
-
 test('per-session directory view shows only one aggregate mode or unhidden real models and retains a hidden current model', () => {
   const { exported } = loadClient()
   const t = exported.__test
@@ -411,7 +320,7 @@ test('per-session directory view shows only one aggregate mode or unhidden real 
   assert.equal(noAggregates.routable, false)
 })
 
-test('fake model helpers use the aggregate member identity instead of legacy aggregate ids', () => {
+test('fake model helpers use the aggregate member identity for capability labels and image switches', () => {
   const { exported } = loadClient('5.0.0-fixture')
   const t = exported.__test
   const selection = { provider: 'model-fuse', model: 'pool--b' }
@@ -451,8 +360,245 @@ test('fake model helpers use the aggregate member identity instead of legacy agg
   assert.deepEqual(JSON.parse(JSON.stringify(candidates.map(item => [item.provider, item.model]))), [['p', 'b']])
   assert.equal(candidates.some(item => item.provider === 'model-fuse'), false)
   assert.equal(t.selectionLabel(selection, state, inventory), 'Model Fuse · Pool / Beta')
+})
 
-  const info = t.currentModelInfo(selection, state, inventory)
-  assert.equal(info.aggregate.id, 'pool')
-  assert.deepEqual(JSON.parse(JSON.stringify(info.actual)), { provider: 'p', model: 'a', providerName: 'Real Provider', modelName: 'Alpha' })
+test('session directory selection keeps native store transitions and reports typed failures', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const store = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups: [], status: 'ready', pending: null, error: null,
+  })
+  const real = { store }
+  const observed = []
+  const originalUpdate = store.update
+  store.update = updater => {
+    originalUpdate(updater)
+    const snapshot = store.getSnapshot()
+    observed.push({ status: snapshot.status, pending: snapshot.pending, error: snapshot.error })
+  }
+  let fail = false
+  sandbox.fetch = async (url, init) => {
+    assert.equal(String(url), '/api/model-fuse/session-model')
+    const body = JSON.parse(init.body)
+    assert.equal(body.sessionId, 's1')
+    if (fail) return jsonResponse({ error: { code: 'SESSION_NOT_LIVE', message: '会话已结束' } }, 409)
+    store.set({ current: { provider: body.provider, model: body.model } })
+    return jsonResponse({ ok: true, selected: { provider: body.provider, model: body.model } })
+  }
+
+  const saved = await t.selectDirectoryViaSession(real, 's1', { provider: 'model-fuse', model: 'pool--a', reasoningEffort: 'high' })
+  assert.equal(saved.ok, true)
+  assert.equal(observed.length, 2)
+  assert.equal(observed[0].status, 'selecting')
+  assert.equal(observed[0].pending.provider, 'model-fuse')
+  assert.equal(observed[1].status, 'ready')
+  assert.equal(observed[1].pending, null)
+  assert.equal(observed[1].error, null)
+
+  fail = true
+  const failed = await t.selectDirectoryViaSession(real, 's1', { provider: 'model-fuse', model: 'pool--a' })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.error.code, 'SESSION_NOT_LIVE')
+  const last = observed[observed.length - 1]
+  assert.equal(last.status, 'error')
+  assert.equal(last.pending, null)
+  assert.match(last.error, /SESSION_NOT_LIVE/)
+})
+
+test('wrapped directory replaces the store, forwards native transitions and switches fake members only for the session', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const groups = [
+    { id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
+    { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }, { id: 'pool--c' }] },
+  ]
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse',
+    hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [
+        { provider: 'p', model: 'a', fakeId: 'pool--a' },
+        { provider: 'p', model: 'b', fakeId: 'pool--b' },
+      ],
+    }],
+  })
+  const base = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups, status: 'ready', pending: null, error: null,
+  })
+  const nativeSelects = []
+  let loadCount = 0
+  const real = {
+    store: base,
+    async load() {
+      loadCount += 1
+      return this.store.getSnapshot()
+    },
+    async select(selection) {
+      nativeSelects.push(selection)
+      this.store.update(store => { store.status = 'selecting'; store.pending = selection })
+      this.store.set({ current: { ...selection }, status: 'ready', pending: null, error: null })
+      return { ok: true }
+    },
+  }
+  const originalDirectoryFor = () => real
+  const service = { directoryFor: originalDirectoryFor }
+  t.patchDirectoryFor(service)
+  try {
+    const wrapped = service.directoryFor('s1')
+    assert.notEqual(wrapped, real)
+    assert.equal(real.store, wrapped.store, 'the base directory writes through the derived store')
+    assert.notEqual(real.store, base)
+    assert.equal(typeof wrapped.store.set, 'function')
+    assert.equal(typeof wrapped.store.update, 'function')
+    let notifications = 0
+    const unsubscribe = wrapped.store.subscribe(() => { notifications += 1 })
+    base.set({ current: { provider: 'p', model: 'b' } })
+    assert.ok(notifications >= 1, 'base store changes refresh the derived view')
+    assert.deepEqual(plain(wrapped.store.getSnapshot().current), { provider: 'p', model: 'b' })
+
+    const loaded = await wrapped.load()
+    assert.equal(loadCount, 1)
+    assert.ok(Array.isArray(loaded.groups))
+
+    const requests = []
+    sandbox.fetch = async (url, init) => {
+      assert.equal(String(url), '/api/model-fuse/session-model')
+      const body = JSON.parse(init.body)
+      requests.push(body)
+      base.set({ current: { provider: body.provider, model: body.model }, status: 'ready', pending: null })
+      return jsonResponse({ ok: true, selected: { provider: body.provider, model: body.model } })
+    }
+    const result = await wrapped.select({ provider: 'model-fuse', model: 'pool--b', reasoningEffort: 'high' })
+    assert.equal(result.ok, true)
+    assert.deepEqual(requests, [{ sessionId: 's1', provider: 'model-fuse', model: 'pool--b', reasoningEffort: 'high' }])
+    assert.equal(nativeSelects.length, 0, 'fake members never call the native save-default selector')
+    assert.deepEqual(plain(wrapped.store.getSnapshot().current), { provider: 'model-fuse', model: 'pool--b' })
+    assert.deepEqual(plain(wrapped.store.getSnapshot().groups.map(group => group.id)), ['model-fuse'])
+    assert.deepEqual(plain(wrapped.store.getSnapshot().groups[0].models.map(model => model.id)), ['pool--a', 'pool--b'])
+    assert.equal(wrapped.store.getSnapshot().status, 'ready')
+    assert.equal(wrapped.store.getSnapshot().pending, null)
+
+    const realResult = await wrapped.select({ provider: 'p', model: 'b' })
+    assert.equal(realResult.ok, true)
+    assert.deepEqual(nativeSelects, [{ provider: 'p', model: 'b' }])
+    assert.deepEqual(plain(wrapped.store.getSnapshot().groups.map(group => group.id)), ['p'])
+    unsubscribe()
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+  assert.equal(real.store, base, 'the original store is restored on dispose')
+  assert.equal(service.directoryFor, originalDirectoryFor, 'the original directoryFor is restored on dispose')
+})
+
+test('directory migrations stay in the same aggregate or fall back to the session real model via the session endpoint', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const groups = [
+    { id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
+    { id: 'model-fuse', name: 'Model Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }, { id: 'pool--c' }] },
+  ]
+  t.updateDirectoryFilterState({
+    providerId: 'model-fuse',
+    hidden: [],
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true,
+      members: [
+        { provider: 'p', model: 'a', fakeId: 'pool--a' },
+        { provider: 'p', model: 'b', fakeId: 'pool--b' },
+      ],
+    }],
+  })
+  const base = memoryStore({
+    current: { provider: 'p', model: 'a' }, groups, status: 'ready', pending: null, error: null,
+  })
+  const nativeSelects = []
+  const real = {
+    store: base,
+    async load() { return this.store.getSnapshot() },
+    async select(selection) { nativeSelects.push(selection) },
+  }
+  const service = { directoryFor: () => real }
+  t.patchDirectoryFor(service)
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+  try {
+    service.directoryFor('s1')
+    const requests = []
+    sandbox.fetch = async (url, init) => {
+      assert.equal(String(url), '/api/model-fuse/session-model')
+      const body = JSON.parse(init.body)
+      requests.push(body)
+      base.set({ current: { provider: body.provider, model: body.model }, status: 'ready', pending: null })
+      return jsonResponse({ ok: true, selected: { provider: body.provider, model: body.model } })
+    }
+    // Enter and leave aggregate mode so p/a is remembered as this session's real model.
+    base.set({ current: { provider: 'model-fuse', model: 'pool--b' } })
+    await tick()
+    base.set({ current: { provider: 'p', model: 'a' } })
+    await tick()
+    base.set({ current: { provider: 'model-fuse', model: 'pool--b' } })
+    await tick()
+    assert.equal(requests.length, 0)
+
+    // Editing the aggregate removes pool--b: the same aggregate's new default fake member takes over.
+    t.updateDirectoryFilterState({
+      providerId: 'model-fuse',
+      hidden: [],
+      aggregates: [{
+        id: 'pool', name: 'Pool', enabled: true,
+        members: [{ provider: 'p', model: 'b', fakeId: 'pool--c' }],
+      }],
+    })
+    await tick()
+    assert.deepEqual(requests, [{ sessionId: 's1', provider: 'model-fuse', model: 'pool--c' }])
+    assert.equal(nativeSelects.length, 0)
+    assert.deepEqual(plain(base.getSnapshot().current), { provider: 'model-fuse', model: 'pool--c' })
+
+    // Deleting the aggregate falls back to the session's last real model.
+    t.updateDirectoryFilterState({ providerId: 'model-fuse', hidden: [], aggregates: [] })
+    await tick()
+    assert.equal(requests.length, 2)
+    assert.deepEqual(requests[1], { sessionId: 's1', provider: 'p', model: 'a' })
+    assert.equal(nativeSelects.length, 0)
+  } finally {
+    t.disposeDirectoryPatch()
+  }
+})
+
+test('plugin snapshot reads only state and inventory, and aggregate state updates publish a live event', async () => {
+  const { exported, sandbox } = loadClient()
+  const t = exported.__test
+  const urls = []
+  sandbox.fetch = async url => {
+    const target = String(url)
+    urls.push(target)
+    if (target === '/api/model-fuse/state') {
+      return jsonResponse({
+        ok: true, providerId: 'model-fuse', hidden: [],
+        aggregates: [
+          { id: 'pool', name: 'Pool', enabled: true, members: [{ provider: 'p', model: 'a', fakeId: 'pool--a' }] },
+          { id: 'off', name: 'Off', enabled: false, members: [{ provider: 'p', model: 'a', fakeId: 'off--a' }] },
+        ],
+      })
+    }
+    if (target === '/api/model-fuse/inventory') {
+      return jsonResponse({ ok: true, groups: [{ id: 'p', name: 'P', models: [{ id: 'a', name: 'A' }] }], aggregates: [] })
+    }
+    throw new Error(`unexpected fetch: ${target}`)
+  }
+  const events = []
+  sandbox.CustomEvent = class {
+    constructor(type, init) { this.type = type; this.detail = init && init.detail }
+  }
+  sandbox.window.dispatchEvent = event => { events.push(event) }
+
+  const snapshot = await t.loadPluginSnapshot()
+  assert.deepEqual(urls.sort(), ['/api/model-fuse/inventory', '/api/model-fuse/state'])
+  assert.equal(snapshot.state.providerId, 'model-fuse')
+  assert.equal(snapshot.inventory.groups[0].id, 'p')
+  assert.deepEqual(plain(t.enabledAggregatesOf(snapshot.state).map(row => row.id)), ['pool'])
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'model-fuse:state')
+  assert.equal(events[0].detail.aggregates.length, 2)
+  assert.deepEqual(plain(t.directoryView('s1', { current: null, groups: snapshot.inventory.groups }).groups.map(group => group.id)), ['p'])
 })

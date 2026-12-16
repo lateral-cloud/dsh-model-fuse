@@ -29,7 +29,10 @@ window.__ModuleLoader__.load({
       let payload = null
       try { payload = await response.json() } catch { payload = null }
       if (!response.ok || payload === null || payload.ok === false) {
-        throw new Error((payload && payload.error && payload.error.message) || `请求失败（HTTP ${response.status}）`)
+        const error = new Error((payload && payload.error && payload.error.message) || `请求失败（HTTP ${response.status}）`)
+        error.code = payload && payload.error && payload.error.code ? payload.error.code : 'HTTP_ERROR'
+        error.status = response.status
+        throw error
       }
       return payload
     }
@@ -51,190 +54,6 @@ window.__ModuleLoader__.load({
       return `${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`
     }
 
-    const OFM_SUBSCRIPTIONS_URL = '/api/our-free-model/subscriptions'
-    const WORKBUDDY_USAGE_URL = '/plugins/dsh-connect-workbuddy/usage?region=cn'
-    const QUOTA_PANE_KEY = 'model-fuse-quota'
-    const MENU_STYLE_ID = 'model-fuse-quota-menu-style'
-
-    async function fetchQuotaJson(url, timeoutMs = 8000) {
-      const controller = typeof AbortController === 'function' ? new AbortController() : null
-      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
-      let response
-      try {
-        response = await fetch(url, {
-          method: 'GET',
-          credentials: 'same-origin',
-          headers: { accept: 'application/json' },
-          ...(controller ? { signal: controller.signal } : {}),
-        })
-      } catch (error) {
-        if (error && error.name === 'AbortError') throw new Error('读取额度超时')
-        throw new Error('无法连接本地额度接口')
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
-      let payload = null
-      try { payload = await response.json() } catch { payload = null }
-      if (!response.ok) {
-        if (response.status === 404) throw new Error('所需插件未安装或额度接口不可用')
-        const detail = payload && payload.error
-        throw new Error((detail && (detail.message || (typeof detail === 'string' ? detail : ''))) || `请求失败（HTTP ${response.status}）`)
-      }
-      if (payload === null) throw new Error('额度接口返回了无法解析的内容')
-      if (payload.ok === false) {
-        const detail = payload.error
-        throw new Error((detail && (detail.message || (typeof detail === 'string' ? detail : ''))) || '额度接口返回失败')
-      }
-      return payload
-    }
-
-    function providerTitle(provider, label) {
-      const names = { codex: 'Codex', claude: 'Claude', gemini: 'Gemini', deepseek: 'DeepSeek', workbuddy: 'WorkBuddy' }
-      const base = names[provider] || provider
-      return label && label !== provider ? `${base} · ${label}` : base
-    }
-
-    function normalizeOfmAccounts(payload) {
-      const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : []
-      return accounts
-        .filter(account => account && account.enabled !== false && account.provider !== 'api')
-        .map(account => {
-          const quota = account.quota && typeof account.quota === 'object' ? account.quota : {}
-          const windows = Array.isArray(quota.windows) ? quota.windows : []
-          return {
-            id: account.id,
-            provider: account.provider,
-            label: account.label || account.id,
-            quota: {
-              status: quota.status || 'unknown',
-              checkedAt: quota.checkedAt || null,
-              windows: windows
-                .filter(window => window && typeof window === 'object')
-                .map(window => ({
-                  id: window.id,
-                  name: window.name,
-                  kind: window.kind,
-                  windowSeconds: window.windowSeconds,
-                  remainingPercent: typeof window.remainingPercent === 'number' ? window.remainingPercent : null,
-                  usedPercent: typeof window.usedPercent === 'number' ? window.usedPercent : null,
-                  resetsAt: window.resetsAt || null,
-                })),
-              error: typeof quota.error === 'string' ? quota.error : (quota.error && quota.error.message ? quota.error.message : ''),
-            },
-          }
-        })
-    }
-
-    function normalizeWorkBuddy(payload) {
-      const body = payload && payload.data && typeof payload.data === 'object' ? payload.data : payload
-      let credits = body && body.credits
-      let source = 'credits'
-      if (!credits || typeof credits.total !== 'number') {
-        const rows = body && body.pool && Array.isArray(body.pool.accounts)
-          ? body.pool.accounts.filter(account => account && typeof account.credits === 'number')
-          : []
-        if (rows.length === 0) return null
-        credits = {
-          total: rows.reduce((sum, account) => sum + account.credits, 0),
-          packages: [],
-          expiringSoon: rows.reduce((sum, account) => sum + (Number(account.expiringSoon) || 0), 0),
-        }
-        source = 'pool'
-      }
-      const packages = Array.isArray(credits.packages)
-        ? credits.packages
-          .filter(pkg => pkg && typeof pkg === 'object')
-          .map(pkg => ({
-            name: pkg.packageName || pkg.name || '积分包',
-            remain: typeof pkg.remain === 'number' ? pkg.remain : null,
-            size: typeof pkg.size === 'number' ? pkg.size : null,
-            monthly: !!pkg.monthly,
-          }))
-        : []
-      return {
-        total: Number(credits.total) || 0,
-        packages,
-        expiringSoon: Number(credits.expiringSoon) || 0,
-        source,
-      }
-    }
-
-    function walletText(wallet) {
-      const currency = String(wallet.currency || 'CNY')
-      const symbol = currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : `${currency} `
-      const amount = Number(wallet.balance)
-      return Number.isFinite(amount) ? `${symbol}${amount.toFixed(2)}` : `${wallet.balance || '0'} ${currency}`
-    }
-
-    function windowLabel(window) {
-      const key = `${window.id || ''} ${window.kind || ''}`.toLowerCase()
-      if (key.includes('week')) return '每周窗口'
-      if (key.includes('five') || key.includes('5h') || key.includes('5_hour') || key.includes('5-hour')) return '5 小时窗口'
-      return window.name || window.id || '额度窗口'
-    }
-
-    function resetSuffix(resetsAt) {
-      if (!resetsAt) return ''
-      const at = Date.parse(resetsAt)
-      if (!Number.isFinite(at)) return ''
-      return at > Date.now() ? ` · ${fmtRemaining(at - Date.now())}后重置` : ' · 即将重置'
-    }
-
-    function quotaStatusMessage(quota) {
-      if (quota.status === 'error') return `额度查询失败${quota.error ? `：${quota.error}` : ''}`
-      if (quota.status === 'unknown') return '额度尚未刷新；请先到官方客户端刷新额度过一次'
-      if (quota.error) return `额度查询失败：${quota.error}`
-      return '此次查询没有返回百分比额度窗口'
-    }
-
-    async function loadDeepSeek(services) {
-      const remote = services && services.remote
-      if (!remote || !remote.account || typeof remote.account.getBalance !== 'function') {
-        return { ok: false, message: 'DSH 账号服务不可用，无法读取 DeepSeek 余额' }
-      }
-      try {
-        const info = {
-          version: typeof services.version === 'string' ? services.version : '',
-          locale: (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN',
-          timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
-        }
-        const result = await remote.account.getBalance(info)
-        if (!result || !result.ok) {
-          return { ok: false, message: (result && result.error && result.error.message) || '无法读取 DeepSeek 余额' }
-        }
-        const value = result.value
-        if (!value) return { ok: true, value: { unauthenticated: true, wallets: [], bonus: [] } }
-        if (value.status !== 'ready') return { ok: false, message: 'DeepSeek 余额查询失败' }
-        const mapWallet = wallet => ({
-          currency: String(wallet.currency || 'CNY'),
-          balance: String(wallet.balance === null || wallet.balance === undefined ? '0' : wallet.balance),
-        })
-        const wallets = Array.isArray(value.value) ? value.value.filter(wallet => wallet && typeof wallet === 'object').map(mapWallet) : []
-        const bonus = Array.isArray(value.bonusWallets) ? value.bonusWallets.filter(wallet => wallet && typeof wallet === 'object').map(mapWallet) : []
-        return { ok: true, value: { unauthenticated: false, wallets, bonus } }
-      } catch (error) {
-        return { ok: false, message: `读取 DeepSeek 余额失败：${error && error.message ? error.message : '未知错误'}` }
-      }
-    }
-
-    async function loadOfm() {
-      try {
-        return { ok: true, value: normalizeOfmAccounts(await fetchQuotaJson(OFM_SUBSCRIPTIONS_URL)) }
-      } catch (error) {
-        return { ok: false, message: error && error.message ? error.message : '无法读取订阅额度' }
-      }
-    }
-
-    async function loadWorkBuddy() {
-      try {
-        const value = normalizeWorkBuddy(await fetchQuotaJson(WORKBUDDY_USAGE_URL))
-        if (!value) return { ok: false, message: 'WorkBuddy 连接器未返回积分余额' }
-        return { ok: true, value }
-      } catch (error) {
-        return { ok: false, message: error && error.message ? error.message : '无法读取 WorkBuddy 积分' }
-      }
-    }
-
     async function loadPluginSnapshot() {
       const results = await Promise.allSettled([
         api('/state', { method: 'GET', headers: {} }),
@@ -248,76 +67,21 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function loadQuotaSnapshot(services) {
-      const results = await Promise.allSettled([
-        loadDeepSeek(services), loadOfm(), loadWorkBuddy(), loadPluginSnapshot(),
-      ])
-      const pick = (index, fallback) => results[index].status === 'fulfilled'
-        ? results[index].value
-        : (fallback || { ok: false, message: '读取额度失败' })
-      const plugin = pick(3, { state: null, inventory: null })
-      return {
-        deepseek: pick(0), ofm: pick(1), workbuddy: pick(2),
-        state: plugin.state, inventory: plugin.inventory, fetchedAt: Date.now(),
-      }
-    }
-
-    function currentModelInfo(selection, state, inventory) {
-      if (!selection || !selection.model) return null
-      const group = inventory && Array.isArray(inventory.groups)
-        ? inventory.groups.find(item => item && item.id === selection.provider)
-        : null
-      const model = group && Array.isArray(group.models)
-        ? group.models.find(item => item && item.id === selection.model)
-        : null
-      let aggregate = null
-      let actual = null
-      if (state && state.providerId === selection.provider && Array.isArray(state.aggregates)) {
-        aggregate = state.aggregates.find(item => item && item.id === aggregateIdOfFake(selection.model)) || null
-        const invRow = inventory && Array.isArray(inventory.aggregates)
-          ? inventory.aggregates.find(item => item && item.id === (aggregate && aggregate.id)) : null
-        const active = (invRow && invRow.lastUsed) || (aggregate && aggregate.active)
-        if (aggregate && active) {
-          const activeGroup = inventory && Array.isArray(inventory.groups)
-            ? inventory.groups.find(item => item && item.id === active.provider)
-            : null
-          const activeModel = activeGroup && Array.isArray(activeGroup.models)
-            ? activeGroup.models.find(item => item && item.id === active.model)
-            : null
-          actual = {
-            provider: active.provider,
-            model: active.model,
-            providerName: activeGroup ? activeGroup.name : active.provider,
-            modelName: activeModel ? activeModel.name : active.model,
-          }
-        }
-      }
-      return {
-        provider: selection.provider || '',
+    /**
+     * The ONLY way this plugin switches models. The host endpoint calls
+     * agent.model.select() for the live session; it never writes the account's
+     * default model, so one conversation cannot leak its choice into new ones.
+     */
+    async function requestSessionModel(sessionId, selection) {
+      const body = {
+        sessionId,
+        provider: selection.provider,
         model: selection.model,
-        providerName: group ? group.name : (selection.provider || '未知来源'),
-        modelName: model ? model.name : selection.model,
-        aggregate,
-        actual,
       }
-    }
-
-    function effortName(reasoning, id) {
-      if (!reasoning || !Array.isArray(reasoning.efforts) || typeof id !== 'string') return null
-      const row = reasoning.efforts.find(item => item && item.id === id)
-      return row ? (row.name || row.id) : null
-    }
-
-    function effortSummary(reasoning) {
-      if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return ''
-      const names = reasoning.efforts.map(effort => effort.name || effort.id).filter(Boolean).join(' / ')
-      return `可选思考强度：${names}（聚合定义）`
-    }
-
-    function previewNextOf(preview, selection) {
-      if (!preview || !selection || selection.provider !== 'model-fuse' || !Array.isArray(preview.aggregates)) return null
-      const row = preview.aggregates.find(item => item && item.id === aggregateIdOfFake(selection.model))
-      return row && row.next ? row.next : null
+      const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort.trim() : ''
+      if (effort.length > 0) body.reasoningEffort = effort
+      const payload = await api('/session-model', { method: 'POST', body: JSON.stringify(body) })
+      return payload.selected || { provider: selection.provider, model: selection.model }
     }
 
     // ------------------------------------------------------------------
@@ -349,6 +113,9 @@ window.__ModuleLoader__.load({
       DIRECTORY_FILTER.ready = true
       for (const listener of [...DIRECTORY_FILTER.listeners]) {
         try { listener() } catch { /* keep notifying other sessions */ }
+      }
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        try { window.dispatchEvent(new CustomEvent('model-fuse:state', { detail: state })) } catch { /* optional UI signal */ }
       }
     }
 
@@ -459,10 +226,10 @@ window.__ModuleLoader__.load({
     }
     const inFlightMigrations = new Set()
 
-    function migrateSessionDirectory(real, sessionId) {
-      if (!DIRECTORY_FILTER.ready || !real || !real.store) return
+    function migrateSessionDirectory(real, sessionId, source) {
+      if (!DIRECTORY_FILTER.ready || !real || !source) return
       let state
-      try { state = real.store.getSnapshot() } catch { return }
+      try { state = source.getSnapshot() } catch { return }
       const current = state && state.current
       if (!current) return
       const pid = DIRECTORY_FILTER.providerId
@@ -478,7 +245,8 @@ window.__ModuleLoader__.load({
         const target = { provider: pid, model: aggregate.members[0].fakeId }
         if (inFlightMigrations.has(sessionId)) return
         inFlightMigrations.add(sessionId)
-        Promise.resolve().then(() => real.select(target)).catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
+        Promise.resolve().then(() => requestSessionModel(sessionId, target))
+          .catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
         return
       }
       // The aggregate was deleted or disabled: fall back to the session's last
@@ -486,7 +254,28 @@ window.__ModuleLoader__.load({
       const target = fallbackRealSelection(sessionId, state)
       if (!target || inFlightMigrations.has(sessionId)) return
       inFlightMigrations.add(sessionId)
-      Promise.resolve().then(() => real.select(target)).catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
+      Promise.resolve().then(() => requestSessionModel(sessionId, target))
+        .catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
+    }
+
+    /**
+     * Change one live session through the host endpoint. The directory's
+     * store is updated with the same selecting/ready/error transitions as the
+     * native ModelDirectory.select, but this path never saves a default.
+     */
+    async function selectDirectoryViaSession(real, sessionId, selection) {
+      const store = real.store
+      store.update(s => { s.status = 'selecting'; s.pending = selection; s.error = null })
+      try {
+        await requestSessionModel(sessionId, selection)
+        store.update(s => { s.status = 'ready'; s.pending = null; s.error = null })
+        return { ok: true, value: undefined }
+      } catch (error) {
+        const code = (error && error.code) || 'MODEL_SELECT_FAILED'
+        const message = (error && error.message) || '切换模型失败，请重试'
+        store.update(s => { s.status = 'error'; s.pending = null; s.error = `${code}: ${message}` })
+        return { ok: false, error: { code, message } }
+      }
     }
 
     function wrapDirectory(real, sessionId) {
@@ -515,21 +304,49 @@ window.__ModuleLoader__.load({
           listeners.add(listener)
           return () => listeners.delete(listener)
         },
+        // ModelDirectory writes through its own store reference. The derived
+        // view still persists those transitions in the base store so the
+        // native selecting / ready / error flow keeps working.
+        set: next => source.set(next),
+        update: updater => source.update(updater),
       }
       const onSource = () => {
         emit()
-        migrateSessionDirectory(real, sessionId)
+        migrateSessionDirectory(real, sessionId, source)
       }
       const onFilter = () => {
         emit()
-        migrateSessionDirectory(real, sessionId)
+        migrateSessionDirectory(real, sessionId, source)
       }
       const offSource = source.subscribe(onSource)
       DIRECTORY_FILTER.listeners.add(onFilter)
+      const originalStore = real.store
+      const originalStoreDescriptor = Object.getOwnPropertyDescriptor(real, 'store')
+      let storeReplaced = false
+      try {
+        Object.defineProperty(real, 'store', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: viewStore,
+        })
+        storeReplaced = real.store === viewStore
+      } catch {
+        try {
+          real.store = viewStore
+          storeReplaced = real.store === viewStore
+        } catch { storeReplaced = false }
+      }
       const cleanup = () => {
         try { offSource() } catch { /* ignore */ }
         DIRECTORY_FILTER.listeners.delete(onFilter)
         directoryPatch.wrappers.delete(real)
+        if (storeReplaced) {
+          try {
+            if (originalStoreDescriptor) Object.defineProperty(real, 'store', originalStoreDescriptor)
+            else real.store = originalStore
+          } catch { /* the directory is being disposed */ }
+        }
       }
       directoryPatch.cleanup.push(cleanup)
       const proxy = new Proxy(real, {
@@ -541,7 +358,17 @@ window.__ModuleLoader__.load({
               return viewStore.getSnapshot()
             }
           }
-          if (prop === 'select') return selection => target.select(selection)
+          if (prop === 'select') {
+            return selection => {
+              // Aggregate fake models are always switched for this session
+              // only. Real models keep the host's native picker behavior
+              // (including reasoning effort and subagent restrictions).
+              if (selection && selection.provider === DIRECTORY_FILTER.providerId) {
+                return selectDirectoryViaSession(target, sessionId, selection)
+              }
+              return target.select(selection)
+            }
+          }
           const value = Reflect.get(target, prop, target)
           return typeof value === 'function' ? value.bind(target) : value
         },
@@ -580,50 +407,7 @@ window.__ModuleLoader__.load({
       directoryPatch.wrappers.clear()
     }
 
-    const MENU_CSS = `
-      .mfq-entry { appearance:none; width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; border:0; border-top:1px solid var(--dsw-alias-border-l1); background:transparent; color:var(--dsw-alias-label-primary); cursor:pointer; font:inherit; font-size:13px; line-height:1.4; padding:10px 12px; text-align:left; }
-      .mfq-entry:hover { background:var(--dsw-alias-bg-layer-2); }
-      .mfq-entry:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:-2px; }
-      .mfq-entry:disabled { opacity:.5; cursor:default; }
-      .mfq-entry-main { display:flex; flex-direction:column; gap:1px; min-width:0; }
-      .mfq-entry-hint { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.35; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-      .mfq-chevron { color:var(--dsw-alias-label-secondary); font-size:16px; line-height:1; }
-      .mfq-pane { display:flex; flex-direction:column; gap:12px; padding:12px; box-sizing:border-box; color:var(--dsw-alias-label-primary); font-size:12.5px; line-height:1.5; min-width:0; }
-      .mfq-pane *, .mfq-pane *::before, .mfq-pane *::after { box-sizing:border-box; }
-      .mfq-head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; }
-      .mfq-title { font-size:14px; font-weight:650; }
-      .mfq-sub { color:var(--dsw-alias-label-secondary); font-size:11.5px; margin-top:2px; }
-      .mfq-refresh { flex:none; appearance:none; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); border-radius:6px; padding:3px 8px; font:inherit; font-size:11px; cursor:pointer; }
-      .mfq-refresh:hover { background:var(--dsw-alias-bg-layer-2); }
-      .mfq-refresh:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
-      .mfq-refresh:disabled { opacity:.6; cursor:default; }
-      .mfq-section { display:flex; flex-direction:column; gap:7px; min-width:0; }
-      .mfq-section + .mfq-section { border-top:1px solid var(--dsw-alias-border-l1); padding-top:11px; }
-      .mfq-current { padding:9px 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:8px; background:var(--dsw-alias-bg-layer-1); gap:2px; }
-      .mfq-kicker { color:var(--dsw-alias-label-secondary); font-size:11px; letter-spacing:.02em; }
-      .mfq-current-name { font-size:13.5px; font-weight:650; overflow-wrap:anywhere; }
-      .mfq-current-meta { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
-      .mfq-current-actual { font-size:11.5px; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
-      .mfq-section-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
-      .mfq-section-title { font-size:12.5px; font-weight:650; }
-      .mfq-badge { flex:none; color:var(--dsw-alias-label-secondary); background:var(--dsw-alias-bg-layer-2); font-size:10.5px; border-radius:999px; padding:1px 6px; }
-      .mfq-rows { display:flex; flex-direction:column; gap:5px; min-width:0; }
-      .mfq-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; min-width:0; }
-      .mfq-row-label { min-width:0; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
-      .mfq-row-value { flex:none; font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
-      .mfq-account { display:flex; flex-direction:column; gap:4px; min-width:0; }
-      .mfq-account + .mfq-account { margin-top:7px; padding-top:7px; border-top:1px dashed var(--dsw-alias-border-l1); }
-      .mfq-account-name { font-weight:600; font-size:12px; overflow-wrap:anywhere; }
-      .mfq-muted { color:var(--dsw-alias-label-secondary); font-size:11.5px; overflow-wrap:anywhere; }
-      .mfq-note { color:var(--dsw-alias-label-secondary); font-size:11px; line-height:1.55; background:var(--dsw-alias-bg-layer-1); border-radius:6px; padding:6px 8px; overflow-wrap:anywhere; }
-      .mfq-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
-      .mfq-effort { display:flex; flex-direction:column; gap:6px; }
-      .mfq-effort-buttons { display:flex; flex-wrap:wrap; gap:5px; }
-      .mfq-effort-btn { appearance:none; border:1px solid var(--dsw-alias-border-l2); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); border-radius:999px; padding:3px 9px; font:inherit; font-size:11.5px; cursor:pointer; }
-      .mfq-effort-btn:hover { background:var(--dsw-alias-bg-layer-2); }
-      .mfq-effort-btn:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
-      .mfq-effort-btn.is-active { border-color:var(--dsw-alias-brand-primary); color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); font-weight:650; }
-      .mfq-effort-btn:disabled { opacity:.55; cursor:default; }
+    const DOCK_CSS = `
       .mfig-dock { width:100%; box-sizing:border-box; margin:0 0 6px; padding:8px 10px; border:1px solid var(--dsw-alias-state-warn-primary,#b7791f); border-radius:10px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.5; display:flex; flex-direction:column; gap:6px; }
       .mfig-dock[data-tone="info"] { border-color:var(--dsw-alias-border-l2); color:var(--dsw-alias-label-secondary); }
       .mfig-title { font-weight:650; }
@@ -636,7 +420,27 @@ window.__ModuleLoader__.load({
       .mfig-btn:disabled { opacity:.55; cursor:default; }
       .mfig-btn-primary { border-color:transparent; background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-on-brand,#fff); }
       .mfig-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfagg-dock { width:100%; box-sizing:border-box; margin:0 0 6px; padding:6px 10px; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.5; display:flex; flex-direction:column; gap:4px; }
+      .mfagg-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
+      .mfagg-title { font-weight:650; white-space:nowrap; }
+      .mfagg-label { color:var(--dsw-alias-label-secondary); white-space:nowrap; }
+      .mfagg-select { min-width:0; flex:1 1 180px; max-width:360px; height:28px; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; padding:0 6px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; }
+      .mfagg-select:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .mfagg-hint { color:var(--dsw-alias-label-secondary); font-size:11.5px; }
+      .mfagg-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
     `
+
+    const DOCK_STYLE_ID = 'model-fuse-dock-style'
+    function installDockStyles() {
+      if (typeof document === 'undefined' || !document || !document.head || typeof document.createElement !== 'function') return null
+      const existing = typeof document.getElementById === 'function' ? document.getElementById(DOCK_STYLE_ID) : null
+      if (existing) return existing
+      const style = document.createElement('style')
+      style.id = DOCK_STYLE_ID
+      style.textContent = DOCK_CSS
+      document.head.appendChild(style)
+      return style
+    }
 
     const CSS = `
       .mf-root { color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.55; max-width: 900px; padding: 4px 0 28px; display: flex; flex-direction: column; gap: 16px; box-sizing: border-box; }
@@ -709,359 +513,6 @@ window.__ModuleLoader__.load({
 
     function Badge({ tone = 'neutral', children }) {
       return h('span', { className: `mf-badge mf-badge-${tone}` }, children)
-    }
-
-    function installMenuStyles() {
-      if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
-        return () => {}
-      }
-      if (typeof document.getElementById === 'function' && document.getElementById(MENU_STYLE_ID)) {
-        return () => {}
-      }
-      const node = document.createElement('style')
-      node.id = MENU_STYLE_ID
-      node.textContent = MENU_CSS
-      document.head.appendChild(node)
-      return () => {
-        if (node.parentNode && typeof node.parentNode.removeChild === 'function') node.parentNode.removeChild(node)
-      }
-    }
-
-    function ModelQuotaEntry(props) {
-      const open = typeof props.openPane === 'function' ? props.openPane : null
-      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-      const [preview, setPreview] = useState(null)
-      const alive = useRef(true)
-      let selection = null
-      try {
-        if (typeof props.useProjection === 'function') {
-          const projected = props.useProjection('modelSelection')
-          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
-        }
-      } catch { selection = null }
-      const modelId = selection && typeof selection.model === 'string' ? selection.model : ''
-      const loadPreview = useCallback(async () => {
-        if (!sessionId) return
-        try {
-          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}${modelId ? `&model=${encodeURIComponent(modelId)}` : ''}`)
-          if (alive.current) setPreview(next)
-        } catch { /* the quota pane remains usable when prediction is unavailable */ }
-      }, [sessionId, modelId])
-      useEffect(() => {
-        alive.current = true
-        void loadPreview()
-        return () => { alive.current = false }
-      }, [loadPreview])
-      const next = previewNextOf(preview, selection)
-      const summary = next ? effortSummary(next.reasoning, next.selectedEffort) : ''
-      return h('button', {
-        type: 'button',
-        className: 'mfq-entry',
-        role: 'menuitem',
-        'data-model-menu-pane': QUOTA_PANE_KEY,
-        'aria-haspopup': 'dialog',
-        'aria-label': '模型与剩余额度',
-        disabled: !open,
-        onClick: () => {
-          void loadPreview()
-          if (open) open({ key: QUOTA_PANE_KEY, title: '模型与剩余额度' })
-        },
-      },
-      h('span', { className: 'mfq-entry-main' },
-        h('span', null, '模型与剩余额度'),
-        next
-          ? h('span', { className: 'mfq-entry-hint' }, `预计 ${next.name}${summary ? ` · ${summary}` : ''}`)
-          : null),
-      h('span', { className: 'mfq-chevron', 'aria-hidden': 'true' }, '›'))
-    }
-
-    function ModelQuotaPane(props) {
-      const services = props.services || {}
-      const [snapshot, setSnapshot] = useState(null)
-      const [loading, setLoading] = useState(true)
-      const [error, setError] = useState('')
-      const [preview, setPreview] = useState(null)
-      const [previewLoading, setPreviewLoading] = useState(true)
-      const [previewError, setPreviewError] = useState('')
-      const [modeBusy, setModeBusy] = useState(false)
-      const [modeError, setModeError] = useState('')
-      const alive = useRef(true)
-      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-      let selection = null
-      try {
-        if (typeof props.useProjection === 'function') {
-          const projected = props.useProjection('modelSelection')
-          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
-        }
-      } catch { selection = null }
-      const selectedModel = selection && typeof selection.model === 'string' ? selection.model : ''
-
-      const load = useCallback(async () => {
-        setLoading(true)
-        try {
-          const next = await loadQuotaSnapshot(services)
-          if (alive.current) {
-            setSnapshot(next)
-            setError('')
-          }
-        } catch (loadError) {
-          if (alive.current) setError(loadError && loadError.message ? loadError.message : '读取额度失败')
-        } finally {
-          if (alive.current) setLoading(false)
-        }
-      }, [services])
-
-      const loadPreview = useCallback(async () => {
-        if (!sessionId) {
-          setPreview(null)
-          setPreviewError('')
-          setPreviewLoading(false)
-          return
-        }
-        setPreviewLoading(true)
-        try {
-          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}${selectedModel ? `&model=${encodeURIComponent(selectedModel)}` : ''}`)
-          if (alive.current) {
-            setPreview(next)
-            setPreviewError('')
-          }
-        } catch (loadError) {
-          if (alive.current) setPreviewError(loadError && loadError.message ? loadError.message : '读取预计成员失败')
-        } finally {
-          if (alive.current) setPreviewLoading(false)
-        }
-      }, [sessionId, selectedModel])
-
-      useEffect(() => {
-        alive.current = true
-        void load()
-        void loadPreview()
-        return () => { alive.current = false }
-      }, [load, loadPreview])
-
-      const predicted = previewNextOf(preview, selection)
-      const predictedSummary = predicted ? effortSummary(predicted.reasoning, predicted.selectedEffort) : ''
-      const info = currentModelInfo(selection, snapshot && snapshot.state, snapshot && snapshot.inventory)
-      const realGroups = snapshot && snapshot.inventory && Array.isArray(snapshot.inventory.groups)
-        ? snapshot.inventory.groups.filter(group => group && group.id !== 'model-fuse') : []
-      const aggregateRows = snapshot && snapshot.state && Array.isArray(snapshot.state.aggregates)
-        ? snapshot.state.aggregates : []
-
-      const selectMode = async target => {
-        if (!sessionId || modeBusy || !target) return
-        if (selection && selection.provider === target.provider && selection.model === target.model) return
-        setModeBusy(true)
-        setModeError('')
-        try {
-          const result = services.switchModel
-            ? await services.switchModel(sessionId, target)
-            : { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
-          if (!result || result.ok === false) throw new Error((result && result.error) || '切换模型失败，请重试')
-          await loadPreview()
-        } catch (switchError) {
-          if (alive.current) setModeError(switchError && switchError.message ? switchError.message : '切换模型失败，请重试')
-        } finally {
-          if (alive.current) setModeBusy(false)
-        }
-      }
-
-      const realFallback = () => {
-        if (selection && selection.provider !== 'model-fuse' && directoryHasModel({ groups: realGroups }, selection)) {
-          return { provider: selection.provider, model: selection.model }
-        }
-        const pseudoState = { groups: realGroups }
-        return recalledRealSelection(sessionId, pseudoState) || fallbackRealSelection(sessionId, pseudoState)
-      }
-
-      const renderModeControls = () => {
-        if (!sessionId) return h('div', { className: 'mfq-muted' }, '会话建立后可切换模型显示模式。')
-        if (!snapshot) return h('div', { className: 'mfq-muted' }, '正在读取聚合定义…')
-        const activeAggregateId = info && info.aggregate ? info.aggregate.id : null
-        const realTarget = realFallback()
-        return h('div', { className: 'mfq-mode' },
-          h('div', { className: 'mfq-mode-row', role: 'radiogroup', 'aria-label': '模型显示模式' },
-            h('button', {
-              type: 'button',
-              role: 'radio',
-              'aria-checked': !activeAggregateId,
-              className: `mfq-effort-btn${!activeAggregateId ? ' is-active' : ''}`,
-              disabled: modeBusy || !realTarget,
-              title: realTarget ? '只显示未隐藏的真实模型' : '没有可切换的真实模型',
-              onClick: () => { void selectMode(realTarget) },
-            }, '无（仅真实模型）'),
-            aggregateRows.map(row => {
-              const target = Array.isArray(row.members) && row.members[0]
-                ? { provider: 'model-fuse', model: row.members[0].fakeId } : null
-              return h('button', {
-                key: row.id,
-                type: 'button',
-                role: 'radio',
-                'aria-checked': activeAggregateId === row.id,
-                className: `mfq-effort-btn${activeAggregateId === row.id ? ' is-active' : ''}`,
-                disabled: modeBusy || !target || row.enabled === false,
-                title: row.enabled === false ? '该聚合已停用' : `只显示「${row.name}」的成员模型`,
-                onClick: () => { void selectMode(target) },
-              }, row.name)
-            })),
-          modeError ? h('div', { className: 'mfq-error', role: 'alert' }, modeError) : null,
-          h('div', { className: 'mfq-note' }, '模式只影响本会话的模型选择器（输入框选择器与 /model）。「无」只显示未隐藏的真实模型；选择聚合时只显示该聚合的成员模型，隐藏规则不作用于聚合内成员。'))
-      }
-      const ds = snapshot ? snapshot.deepseek : null
-      const ofm = snapshot ? snapshot.ofm : null
-      const wb = snapshot ? snapshot.workbuddy : null
-
-      const renderDeepSeek = () => {
-        if (!ds) return h('div', { className: 'mfq-muted' }, '正在读取 DeepSeek 余额…')
-        if (!ds.ok) return h('div', { className: 'mfq-muted' }, ds.message)
-        if (ds.value.unauthenticated) return h('div', { className: 'mfq-muted' }, '未登录 DeepSeek 账号，暂无余额可显示。')
-        const rows = []
-        ds.value.wallets.forEach((wallet, index) => rows.push(h('div', { className: 'mfq-row', key: `wallet-${index}` },
-          h('span', { className: 'mfq-row-label' }, '充值余额'),
-          h('span', { className: 'mfq-row-value' }, walletText(wallet)))))
-        ds.value.bonus.forEach((wallet, index) => rows.push(h('div', { className: 'mfq-row', key: `bonus-${index}` },
-          h('span', { className: 'mfq-row-label' }, '赠金'),
-          h('span', { className: 'mfq-row-value' }, walletText(wallet)))))
-        if (rows.length === 0) return h('div', { className: 'mfq-muted' }, '账号未返回余额钱包。')
-        return h('div', { className: 'mfq-rows' }, rows)
-      }
-
-      const renderOfm = () => {
-        if (!ofm) return h('div', { className: 'mfq-muted' }, '正在读取订阅额度…')
-        if (!ofm.ok) return h('div', { className: 'mfq-muted' }, ofm.message)
-        if (ofm.value.length === 0) return h('div', { className: 'mfq-muted' }, '未配置 Codex / Claude / Gemini 订阅账号。')
-        return ofm.value.map(account => {
-          const rows = account.quota.windows.map((window, index) => {
-            const pct = typeof window.remainingPercent === 'number'
-              ? window.remainingPercent
-              : (typeof window.usedPercent === 'number' ? Math.max(0, 100 - window.usedPercent) : null)
-            return h('div', { className: 'mfq-row', key: `${account.id}-${window.id || index}` },
-              h('span', { className: 'mfq-row-label' }, `${windowLabel(window)}${resetSuffix(window.resetsAt)}`),
-              h('span', { className: 'mfq-row-value' }, pct === null ? '—' : `${Math.round(pct)}%`))
-          })
-          return h('div', { className: 'mfq-account', key: account.id },
-            h('div', { className: 'mfq-account-name' }, providerTitle(account.provider, account.label)),
-            rows.length > 0
-              ? h('div', { className: 'mfq-rows' }, rows)
-              : h('div', { className: 'mfq-muted' }, quotaStatusMessage(account.quota)))
-        })
-      }
-
-      const renderWorkBuddy = () => {
-        if (!wb) return h('div', { className: 'mfq-muted' }, '正在读取 WorkBuddy 积分…')
-        if (!wb.ok) return h('div', { className: 'mfq-muted' }, wb.message)
-        const rows = [
-          h('div', { className: 'mfq-row', key: 'total' },
-            h('span', { className: 'mfq-row-label' }, '可用积分'),
-            h('span', { className: 'mfq-row-value' }, String(wb.value.total))),
-        ]
-        if (wb.value.expiringSoon > 0) {
-          rows.push(h('div', { className: 'mfq-row', key: 'expiring' },
-            h('span', { className: 'mfq-row-label' }, '即将过期积分'),
-            h('span', { className: 'mfq-row-value' }, String(wb.value.expiringSoon))))
-        }
-        wb.value.packages.slice(0, 4).forEach((pkg, index) => {
-          const amount = pkg.remain !== null ? (pkg.size !== null ? `${pkg.remain} / ${pkg.size}` : String(pkg.remain)) : '—'
-          rows.push(h('div', { className: 'mfq-row', key: `pkg-${index}` },
-            h('span', { className: 'mfq-row-label' }, `积分包 · ${pkg.name}${pkg.monthly ? '（月度）' : ''}`),
-            h('span', { className: 'mfq-row-value' }, amount)))
-        })
-        if (wb.value.packages.length > 4) {
-          rows.push(h('div', { className: 'mfq-muted', key: 'more' }, `另有 ${wb.value.packages.length - 4} 个积分包未列出。`))
-        }
-        if (wb.value.source === 'pool') {
-          rows.push(h('div', { className: 'mfq-muted', key: 'pool' }, '积分来自账号池余额汇总。'))
-        }
-        return h('div', { className: 'mfq-rows' }, rows)
-      }
-
-      const renderFixedEffort = () => {
-        if (!selection || selection.provider !== 'model-fuse') {
-          return h('div', { className: 'mfq-note' }, '当前为真实模型。思考强度由原生模型选择器的思考强度项控制。')
-        }
-        const aggregate = info && info.aggregate
-        const member = aggregate && Array.isArray(aggregate.members)
-          ? aggregate.members.find(item => item && item.fakeId === selection.model)
-          : null
-        const row = Array.isArray(preview && preview.aggregates)
-          ? preview.aggregates.find(item => item && item.id === (aggregate && aggregate.id)) : null
-        const next = row && row.next
-        const memberEfforts = member && Array.isArray(member.efforts) ? member.efforts : []
-        const nextEfforts = next && Array.isArray(next.efforts)
-          ? next.efforts
-          : (next && next.reasoning && Array.isArray(next.reasoning.efforts) ? next.reasoning.efforts.map(item => item.id) : [])
-        if (!aggregate) return h('div', { className: 'mfq-muted' }, '当前聚合不可用或已停用。')
-        const predictedText = next ? `${next.name} · ${next.providerName}` : '暂无可用成员'
-        const labelEfforts = (values, reasoning) => {
-          const labels = (Array.isArray(values) ? values : []).map(id => effortName(reasoning, id) || id)
-          return labels.length > 0 ? labels.join(' / ') : '模型默认'
-        }
-        return h('div', { className: 'mfq-rows' },
-          h('div', { className: 'mfq-row' },
-            h('span', { className: 'mfq-row-label' }, '所选假模型首试成员'),
-            h('span', { className: 'mfq-row-value' }, member ? `${member.model} · 可调 ${labelEfforts(memberEfforts, next && next.reasoning)}` : '正在读取…')),
-          h('div', { className: 'mfq-row' },
-            h('span', { className: 'mfq-row-label' }, '预计下一次请求成员'),
-            h('span', { className: 'mfq-row-value' }, predictedText)),
-          h('div', { className: 'mfq-row' },
-            h('span', { className: 'mfq-row-label' }, '预计成员可选思考强度'),
-            h('span', { className: 'mfq-row-value' }, next ? labelEfforts(nextEfforts, next.reasoning) : '—')),
-          h('div', { className: 'mfq-note' }, '每个假模型的可选思考强度在聚合编辑时按真实成员配置。在原生模型选择器选择哪个聚合模型，只决定本次请求首试哪个真实成员；失败后按原有冷却、限流、风控、额度与上下文规则回退。回退成员支持所选强度时沿用，不支持时使用该成员自身默认强度。'))
-      }
-
-      return h('div', { className: 'mfq-pane', role: 'group', 'aria-label': '模型与剩余额度' },
-        h('div', { className: 'mfq-head' },
-          h('div', null,
-            h('div', { className: 'mfq-title' }, '模型与剩余额度'),
-            h('div', { className: 'mfq-sub' }, '当前会话模型与各账号额度概览')),
-          h('button', {
-            type: 'button',
-            className: 'mfq-refresh',
-            autoFocus: true,
-            disabled: loading || previewLoading,
-            'aria-label': '刷新额度',
-            onClick: () => { void load(); void loadPreview() },
-          }, loading || previewLoading ? '读取中…' : '刷新')),
-        error ? h('div', { className: 'mfq-error', role: 'alert' }, error) : null,
-        previewError ? h('div', { className: 'mfq-error', role: 'alert' }, previewError) : null,
-        h('div', { className: 'mfq-section' },
-          h('div', { className: 'mfq-section-head' },
-            h('span', { className: 'mfq-section-title' }, '本会话模型显示模式'),
-            h('span', { className: 'mfq-badge' }, '会话级')),
-          renderModeControls()),
-        h('div', { className: 'mfq-section mfq-current' },
-          h('div', { className: 'mfq-kicker' }, '当前会话模型'),
-          info
-            ? h(React.Fragment, null,
-              h('div', { className: 'mfq-current-name' }, info.modelName),
-              h('div', { className: 'mfq-current-meta' }, info.providerName),
-              info.actual
-                ? h('div', { className: 'mfq-current-actual' }, `实际使用：${info.actual.modelName} · ${info.actual.providerName}`)
-                : null,
-              predicted
-                ? h('div', { className: 'mfq-current-actual' }, `预计下一成员：${predicted.name} · ${predicted.providerName}${predictedSummary ? ` · ${predictedSummary}` : ''}`)
-                : null)
-            : h('div', { className: 'mfq-muted' }, '暂未读取到当前会话模型。')),
-        h('div', { className: 'mfq-section' },
-          h('div', { className: 'mfq-section-head' },
-            h('span', { className: 'mfq-section-title' }, '思考强度'),
-            h('span', { className: 'mfq-badge' }, '聚合定义固定')),
-          renderFixedEffort()),
-        h('div', { className: 'mfq-section' },
-          h('div', { className: 'mfq-section-head' },
-            h('span', { className: 'mfq-section-title' }, 'DeepSeek 账号'),
-            h('span', { className: 'mfq-badge' }, '余额')),
-          renderDeepSeek()),
-        h('div', { className: 'mfq-section' },
-          h('div', { className: 'mfq-section-head' },
-            h('span', { className: 'mfq-section-title' }, '订阅账号'),
-            h('span', { className: 'mfq-badge' }, '窗口百分比')),
-          renderOfm()),
-        h('div', { className: 'mfq-section' },
-          h('div', { className: 'mfq-section-head' },
-            h('span', { className: 'mfq-section-title' }, 'WorkBuddy'),
-            h('span', { className: 'mfq-badge' }, '积分')),
-          renderWorkBuddy(),
-          h('div', { className: 'mfq-note' }, 'hy4-flash-free 的 24 小时免费额度由 WorkBuddy 官方客户端管理；本机连接器目前只返回积分，不返回该额度的剩余百分比。')))
     }
 
     function ErrorBoundary(props) {
@@ -1309,6 +760,138 @@ window.__ModuleLoader__.load({
         guardError ? h('div', { className: 'mfig-error', role: 'alert' }, guardError) : null)
     }
     const EMPTY_ARRAY = []
+
+    function enabledAggregatesOf(state) {
+      return (Array.isArray(state && state.aggregates) ? state.aggregates : [])
+        .filter(row => row && row.enabled !== false && Array.isArray(row.members) && row.members.length > 0)
+    }
+
+    /**
+     * Independent, per-session aggregate mode selector. It lives in the
+     * composer dock next to the native model picker, so choosing an aggregate
+     * never masquerades as picking a concrete model. The native picker then
+     * lists that aggregate's member models (and automatically routes them).
+     */
+    function AggregateDock(props) {
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+      let selection = null
+      try {
+        if (typeof props.useProjection === 'function') {
+          const projected = props.useProjection('modelSelection')
+          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
+        }
+      } catch { selection = null }
+
+      const [snap, setSnap] = useState({ state: null, inventory: null })
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const alive = useRef(true)
+
+      const refresh = useCallback(async () => {
+        try {
+          const next = await loadPluginSnapshot()
+          if (!alive.current) return
+          setSnap(previous => ({
+            state: next.state || previous.state,
+            inventory: next.inventory || previous.inventory,
+          }))
+        } catch { /* keep the last snapshot; the host endpoint stays authoritative */ }
+      }, [])
+
+      useEffect(() => {
+        alive.current = true
+        void refresh()
+        const timer = setInterval(() => { void refresh() }, 15000)
+        const onFocus = () => { void refresh() }
+        const onState = event => {
+          if (event && event.detail && Array.isArray(event.detail.aggregates)) {
+            setSnap(previous => ({ ...previous, state: event.detail }))
+          }
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('focus', onFocus)
+          window.addEventListener('model-fuse:state', onState)
+        }
+        return () => {
+          alive.current = false
+          clearInterval(timer)
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('focus', onFocus)
+            window.removeEventListener('model-fuse:state', onState)
+          }
+        }
+      }, [refresh])
+
+      const state = snap.state
+      if (!sessionId || !state) return null
+      const pid = state.providerId || 'model-fuse'
+      const aggregates = enabledAggregatesOf(state)
+      const selectedAggregateId = selection && selection.provider === pid && typeof selection.model === 'string'
+        ? aggregateIdOfFake(selection.model) : ''
+      const current = aggregates.find(row => row.id === selectedAggregateId) || null
+      if (aggregates.length === 0 && !current) return null
+      const currentInventory = current && snap.inventory && Array.isArray(snap.inventory.aggregates)
+        ? snap.inventory.aggregates.find(row => row && row.id === current.id) : null
+      const lastUsed = currentInventory && currentInventory.lastUsed
+      const lastUsedText = lastUsed && lastUsed.provider && lastUsed.model
+        ? ` 该聚合最近实际使用：${lastUsed.provider}/${lastUsed.model}。` : ''
+
+      const onChange = async event => {
+        const nextId = event.target.value
+        if (busy) return
+        setError('')
+        let target = null
+        if (nextId === '') {
+          target = fallbackRealSelection(sessionId, snap.inventory)
+          if (!target) {
+            setError('当前没有可用的原生模型，请先在模型设置中启用模型或稍后重试。')
+            return
+          }
+        } else {
+          const aggregate = aggregates.find(row => row.id === nextId)
+          const first = aggregate && Array.isArray(aggregate.members) ? aggregate.members[0] : null
+          if (!first || !first.fakeId) {
+            setError('这个聚合当前没有可用成员，请先到设置页检查聚合。')
+            return
+          }
+          target = { provider: pid, model: first.fakeId }
+        }
+        setBusy(true)
+        try {
+          const result = await props.switchSessionModel(target)
+          if (result && result.ok === false) {
+            setError(result.error || '切换模型失败，请重试。')
+            return
+          }
+          if (nextId === '') rememberRealSelection(sessionId, target)
+          void refresh()
+        } catch (err) {
+          setError(err && err.message ? err.message : '切换模型失败，请重试。')
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('section', { className: 'mfagg-dock', 'aria-label': '聚合模型选择' },
+        h('div', { className: 'mfagg-row' },
+          h('span', { className: 'mfagg-title' }, 'Model Fuse'),
+          h('label', { className: 'mfagg-label' },
+            '本次会话使用',
+            h('select', {
+              className: 'mfagg-select',
+              'aria-label': '选择本次会话使用的聚合模型',
+              value: current ? current.id : '',
+              disabled: busy || aggregates.length === 0,
+              onChange: event => { void onChange(event) },
+              style: { marginLeft: '6px' },
+            },
+              h('option', { value: '' }, '无聚合（原生模型）'),
+              aggregates.map(row => h('option', { key: row.id, value: row.id }, `${row.name || row.id}（${row.members.length} 个成员）`))))),
+        h('div', { className: 'mfagg-hint' }, current
+          ? `当前聚合：${current.name || current.id}。可在模型选择器中选择该聚合的具体成员；失败时由插件自动切换。仅当前会话生效。${lastUsedText}`
+          : '使用原生模型选择器。选择聚合后可指定该聚合的成员；仅当前会话生效。'),
+        error ? h('div', { className: 'mfagg-error', role: 'alert' }, error) : null)
+    }
 
     function memberStatus(member, now) {
       const quota = member.quota
@@ -1604,7 +1187,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'mf-card-head' },
               h('h3', { className: 'mf-card-title' }, '模型选择器里显示哪些模型'),
               h(Badge, { tone: visibleHiddenCount > 0 ? 'info' : 'neutral' }, `已隐藏 ${visibleHiddenCount} 个`)),
-            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
+            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从“无聚合（原生模型）”模式的聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
             h('div', { className: 'mf-inline' },
               h('input', { className: 'mf-input mf-grow', type: 'search', 'aria-label': '搜索模型或来源', placeholder: '搜索模型名或来源…', value: query, onChange: e => setQuery(e.target.value) }),
               h('select', { className: 'mf-select', 'aria-label': '按来源筛选', value: providerFilter, onChange: e => setProviderFilter(e.target.value) },
@@ -1640,7 +1223,7 @@ window.__ModuleLoader__.load({
                       visible ? null : h(Badge, { tone: 'neutral' }, '已隐藏')))
                 })))
             }),
-          h('p', { className: 'mf-note' }, '说明：模型是否出现在选择器与聚合使用是两套独立的规则。隐藏全部来源也可以；聚合模型仍会出现在独立的 Model Fuse 分组中。'),
+          h('p', { className: 'mf-note' }, '说明：隐藏只影响“无聚合（原生模型）”模式；聊天输入区的 Model Fuse 选择器独立决定本次会话使用哪个聚合，聚合成员不受隐藏影响。'),
           state.hidden.length > visibleHiddenCount ? h('p', { className: 'mf-note' }, `另有 ${state.hidden.length - visibleHiddenCount} 条隐藏记录对应的模型当前不在可用清单中；它们会在模型重新上线后继续生效。`) : null
         )
       }
@@ -1650,7 +1233,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'mf-head' },
           h('div', { className: 'mf-heading' },
             h('h2', { className: 'mf-title' }, 'Model Fuse · 模型聚合'),
-            h('p', { className: 'mf-sub' }, '精简模型选择器，把一组模型打包成一个自动轮换的模型。成员额度耗尽、限流、风控停用、凭据缺失、超时或临时故障时冷却并切到下一个，并按会话粘性与上下文窗口选择成员；回答中途被中断时，插件自动续写。')),
+            h('p', { className: 'mf-sub' }, '精简模型选择器，把一组模型打包成一个自动轮换的模型。成员额度耗尽、限流、风控停用、凭据缺失、超时或临时故障时冷却并切到下一个，并按会话粘性与上下文窗口选择成员；回答中途被中断时，插件自动续写。聚合选择按会话隔离，不会修改全局默认模型。')),
           h('button', { type: 'button', className: 'mf-btn', disabled: busy, onClick: () => { setError(''); setNotice(''); void loadAll() } }, busy ? '处理中…' : '刷新清单')),
         h('div', { className: 'mf-tabs', role: 'tablist', 'aria-label': 'Model Fuse 页面' },
           h('button', { type: 'button', role: 'tab', className: 'mf-tab', 'aria-selected': tab === 'aggregates', onClick: () => setTab('aggregates') }, '聚合模型', h('span', { className: 'mf-count' }, state ? state.aggregates.length : '…')),
@@ -1665,10 +1248,12 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       __test: {
-        normalizeOfmAccounts, normalizeWorkBuddy, currentModelInfo, loadQuotaSnapshot, loadDeepSeek,
-        windowLabel, quotaStatusMessage, providerTitle, walletText,
+        aggregateIdOfFake, fmtRemaining, requestSessionModel, loadPluginSnapshot,
+        rememberRealSelection, recalledRealSelection, fallbackRealSelection,
+        migrateSessionDirectory, wrapDirectory, selectDirectoryViaSession, patchDirectoryFor, disposeDirectoryPatch,
+        enabledAggregatesOf,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel,
-        effortName, effortSummary, previewNextOf, directoryView, updateDirectoryFilterState,
+        directoryView, updateDirectoryFilterState,
       },
       apply(ctx) {
         const services = { remote: null, version: '', modelDirectories: null }
@@ -1705,27 +1290,19 @@ window.__ModuleLoader__.load({
           if (typeof ctx.effect === 'function') ctx.effect(() => () => disposeDirectoryPatch(), 'model-fuse: session model picker')
         } catch {}
         try {
-          if (typeof ctx.effect === 'function') ctx.effect(() => installMenuStyles(), 'model-fuse: quota menu styles')
-          else installMenuStyles()
-        } catch { installMenuStyles() }
+          const style = installDockStyles()
+          if (style && typeof ctx.effect === 'function') {
+            ctx.effect(() => () => {
+              try { if (style.parentNode) style.parentNode.removeChild(style) } catch { /* already removed */ }
+            }, 'model-fuse: dock styles')
+          }
+        } catch { /* unstyled fallback still works */ }
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'model-fuse',
           order: 37,
           label: () => 'Model Fuse',
         }, props => h(ErrorBoundary, null, h(Page, props))))
-        try {
-          ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
-            name: 'conversation.input.model.options',
-            id: 'model-fuse-quota',
-          }, props => h(ModelQuotaEntry, props)))
-          ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
-            name: 'conversation.input.model.pane',
-            key: QUOTA_PANE_KEY,
-          }, props => h(ErrorBoundary, null, h(ModelQuotaPane, { ...props, services }))))
-        } catch (error) {
-          if (typeof console !== 'undefined' && console.warn) console.warn('[model-fuse] quota menu unavailable:', error)
-        }
         try {
           const getConversation = sessionId => {
             try {
@@ -1737,26 +1314,16 @@ window.__ModuleLoader__.load({
             }
           const switchModel = async (sessionId, target) => {
             try {
-              const directories = services.modelDirectories
-              if (directories && typeof directories.directoryFor === 'function') {
-                const directory = directories.directoryFor(sessionId)
-                const result = await directory.select({ provider: target.provider, model: target.model })
-                if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
-                return { ok: true }
-              }
-              const remote = services.remote
-              if (remote && remote.session && typeof remote.session.selectModel === 'function') {
-                const result = await remote.session.selectModel({ sessionId, provider: target.provider, model: target.model })
-                if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
-                return { ok: true }
-              }
-              return { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
+              const selected = await requestSessionModel(sessionId, { provider: target.provider, model: target.model })
+              if (selected && selected.provider !== DIRECTORY_FILTER.providerId) rememberRealSelection(sessionId, selected)
+              return { ok: true, selected }
             } catch (error) {
               return { ok: false, error: error && error.message ? error.message : '切换模型失败，请重试' }
             }
           }
           services.switchModel = switchModel
           const injectDock = sessionId => ({
+            sessionId,
             imagesInDraft(ids) {
               if (!Array.isArray(ids) || ids.length === 0) return []
               try {
@@ -1791,6 +1358,14 @@ window.__ModuleLoader__.load({
             id: 'model-fuse-image-guard',
             inject: injectDock,
           }, props => h(ErrorBoundary, null, h(ImageGuardDock, props))))
+          ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+            name: 'conversation.input.dock',
+            id: 'model-fuse-aggregate-selector',
+            inject: sessionId => ({
+              sessionId,
+              switchSessionModel: target => switchModel(sessionId, target),
+            }),
+          }, props => h(ErrorBoundary, null, h(AggregateDock, props))))
         } catch (error) {
           if (typeof console !== 'undefined' && console.warn) console.warn('[model-fuse] image guard unavailable:', error)
         }

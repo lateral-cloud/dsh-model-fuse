@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Fuse",
-    "description": "Hide selected models from the chat model picker and combine several models into one ordered, quota-aware aggregate. Model Fuse cools exhausted members, switches automatically, and sends an automatic continuation when a quota wall interrupts an answer."
+    "description": "Hide selected models from the chat model picker and combine others into a failover aggregate. Pick the aggregate for each session from a separate composer selector without changing the global default; cool risk, rate-limit, timeout and quota failures at the right scope, switch automatically, and continue a partial answer in the same conversation."
   }
 }
