@@ -144,4 +144,4 @@ DSH 会先看聚合模型声明的上下文窗口，再发请求；Model Fuse �
 
 ## 作者与许可
 
-独立实现，MIT 许可，见 [LICENSE](./LICENSE)。问题反馈与功能建议请使用 [GitHub Issues](https://github.com/Side-Cloud/dsh-model-fuse/issues)。
+独立实现，MIT 许可，见 [LICENSE](./LICENSE)。问题反馈与功能建议请使用 [GitHub Issues](https://github.com/lateral-cloud/dsh-model-fuse/issues)。

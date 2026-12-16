@@ -30,14 +30,14 @@
     "dsh": "^0.3.0-rc.2"
   },
   "license": "MIT",
-  "author": "Side-Cloud",
+  "author": "lateral-cloud",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Side-Cloud/dsh-model-fuse.git"
+    "url": "git+https://github.com/lateral-cloud/dsh-model-fuse.git"
   },
-  "homepage": "https://github.com/Side-Cloud/dsh-model-fuse#readme",
+  "homepage": "https://github.com/lateral-cloud/dsh-model-fuse#readme",
   "bugs": {
-    "url": "https://github.com/Side-Cloud/dsh-model-fuse/issues"
+    "url": "https://github.com/lateral-cloud/dsh-model-fuse/issues"
   },
   "keywords": [
     "dsh",

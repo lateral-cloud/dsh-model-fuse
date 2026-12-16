@@ -1,5 +1,5 @@
-url: https://github.com/Side-Cloud/dsh-model-fuse
-name: Side-Cloud/dsh-model-fuse
+url: https://github.com/lateral-cloud/dsh-model-fuse
+name: lateral-cloud/dsh-model-fuse
 category: model
 description:
   en: 'Hide selected chat models and combine others into a failover aggregate with native per-member fake models named after the real models and grouped under their real providers (no aggregate prefixes or member badges). Pick an aggregate per session from a separate composer selector without changing the default model; configure each member''s reasoning levels individually, route by context window, image support and session affinity, cool failures at the right scope, continue after partial output, and guard image drafts with a session-level vision-model switch.'
