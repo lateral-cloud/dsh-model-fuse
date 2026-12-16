@@ -612,14 +612,13 @@ window.__ModuleLoader__.load({
       .mfig-btn:disabled { opacity:.55; cursor:default; }
       .mfig-btn-primary { border-color:transparent; background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-label-on-brand,#fff); }
       .mfig-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
-      .mfagg-dock { width:100%; box-sizing:border-box; margin:0 0 6px; padding:6px 10px; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font-size:12px; line-height:1.5; display:flex; flex-direction:column; gap:4px; }
-      .mfagg-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
-      .mfagg-title { font-weight:650; white-space:nowrap; }
-      .mfagg-label { color:var(--dsw-alias-label-secondary); white-space:nowrap; }
-      .mfagg-select { min-width:0; flex:1 1 180px; max-width:360px; height:28px; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; padding:0 6px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; }
-      .mfagg-select:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
-      .mfagg-hint { color:var(--dsw-alias-label-secondary); font-size:11.5px; }
-      .mfagg-error { color:var(--dsw-alias-state-error-primary); font-size:11.5px; overflow-wrap:anywhere; }
+      .mfagg-control { display:inline-flex; align-items:center; gap:4px; min-width:0; flex:0 1 auto; }
+      .mfagg-chip { min-width:0; max-width:170px; height:28px; box-sizing:border-box; border:1px solid transparent; border-radius:6px; padding:0 4px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:20px; cursor:pointer; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
+      .mfagg-chip:hover { background:var(--dsw-alias-bg-layer-2); }
+      .mfagg-chip:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .mfagg-chip:disabled { opacity:.55; cursor:default; }
+      .mfagg-chip[aria-invalid="true"] { border-color:var(--dsw-alias-state-error-primary); }
+      .mfagg-error { color:var(--dsw-alias-state-error-primary); font-size:12px; font-weight:650; cursor:help; }
     `
 
     const DOCK_STYLE_ID = 'model-fuse-dock-style'
@@ -975,11 +974,19 @@ window.__ModuleLoader__.load({
         .filter(row => row && row.enabled !== false && Array.isArray(row.members) && row.members.length > 0)
     }
 
+    function aggregateMenuOptions(state) {
+      return [
+        { value: '', label: '无聚合' },
+        ...enabledAggregatesOf(state).map(row => ({ value: row.id, label: row.name || row.id })),
+      ]
+    }
+
     /**
      * Independent, per-session aggregate mode selector. It lives in the
-     * composer dock next to the native model picker, so choosing an aggregate
-     * never masquerades as picking a concrete model. The native picker then
-     * lists that aggregate's member models (and automatically routes them).
+     * composer tool row immediately before the native model picker, so choosing
+     * an aggregate never masquerades as picking a concrete model. The native
+     * picker then lists that aggregate's member models (and automatically
+     * routes them).
      */
     function AggregateDock(props) {
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
@@ -1039,11 +1046,7 @@ window.__ModuleLoader__.load({
         ? aggregateIdOfFake(selection.model) : ''
       const current = aggregates.find(row => row.id === selectedAggregateId) || null
       if (aggregates.length === 0 && !current) return null
-      const currentInventory = current && snap.inventory && Array.isArray(snap.inventory.aggregates)
-        ? snap.inventory.aggregates.find(row => row && row.id === current.id) : null
-      const lastUsed = currentInventory && currentInventory.lastUsed
-      const lastUsedText = lastUsed && lastUsed.provider && lastUsed.model
-        ? ` 该聚合最近实际使用：${lastUsed.provider}/${lastUsed.model}。` : ''
+      const menuOptions = aggregateMenuOptions(state)
 
       const onChange = async event => {
         const nextId = event.target.value
@@ -1081,25 +1084,18 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('section', { className: 'mfagg-dock', 'aria-label': '聚合模型选择' },
-        h('div', { className: 'mfagg-row' },
-          h('span', { className: 'mfagg-title' }, 'Model Fuse'),
-          h('label', { className: 'mfagg-label' },
-            '本次会话使用',
-            h('select', {
-              className: 'mfagg-select',
-              'aria-label': '选择本次会话使用的聚合模型',
-              value: current ? current.id : '',
-              disabled: busy || aggregates.length === 0,
-              onChange: event => { void onChange(event) },
-              style: { marginLeft: '6px' },
-            },
-              h('option', { value: '' }, '无聚合（原生模型）'),
-              aggregates.map(row => h('option', { key: row.id, value: row.id }, `${row.name || row.id}（${row.members.length} 个成员）`))))),
-        h('div', { className: 'mfagg-hint' }, current
-          ? `当前聚合：${current.name || current.id}。可在模型选择器中选择该聚合的具体成员；失败时由插件自动切换。仅当前会话生效。${lastUsedText}`
-          : '使用原生模型选择器。选择聚合后可指定该聚合的成员；仅当前会话生效。'),
-        error ? h('div', { className: 'mfagg-error', role: 'alert' }, error) : null)
+      return h('span', { className: 'mfagg-control' },
+        h('select', {
+          className: 'mfagg-chip',
+          'aria-label': '选择本次会话使用的聚合模型',
+          'aria-invalid': error ? 'true' : undefined,
+          title: error || '选择本次会话使用的聚合模型',
+          value: current ? current.id : '',
+          disabled: busy || aggregates.length === 0,
+          onChange: event => { void onChange(event) },
+        },
+          menuOptions.map(option => h('option', { key: option.value || '__none', value: option.value }, option.label))),
+        error ? h('span', { className: 'mfagg-error', role: 'alert', title: error, 'aria-label': `切换模型失败：${error}` }, '!') : null)
     }
 
     function memberStatus(member, now) {
@@ -1391,7 +1387,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'mf-card-head' },
               h('h3', { className: 'mf-card-title' }, '模型选择器里显示哪些模型'),
               h(Badge, { tone: visibleHiddenCount > 0 ? 'info' : 'neutral' }, `已隐藏 ${visibleHiddenCount} 个`)),
-            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从“无聚合（原生模型）”模式的聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
+            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从“无聚合”模式的聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
             h('div', { className: 'mf-inline' },
               h('input', { className: 'mf-input mf-grow', type: 'search', 'aria-label': '搜索模型或来源', placeholder: '搜索模型名或来源…', value: query, onChange: e => setQuery(e.target.value) }),
               h('select', { className: 'mf-select', 'aria-label': '按来源筛选', value: providerFilter, onChange: e => setProviderFilter(e.target.value) },
@@ -1427,7 +1423,7 @@ window.__ModuleLoader__.load({
                       visible ? null : h(Badge, { tone: 'neutral' }, '已隐藏')))
                 })))
             }),
-          h('p', { className: 'mf-note' }, '说明：隐藏只影响“无聚合（原生模型）”模式；聊天输入区的 Model Fuse 选择器独立决定本次会话使用哪个聚合，聚合成员不受隐藏影响。'),
+          h('p', { className: 'mf-note' }, '说明：隐藏只影响“无聚合”模式；聊天输入框底部工具栏的聚合选择器独立决定本次会话使用哪个聚合，聚合成员不受隐藏影响。'),
           state.hidden.length > visibleHiddenCount ? h('p', { className: 'mf-note' }, `另有 ${state.hidden.length - visibleHiddenCount} 条隐藏记录对应的模型当前不在可用清单中；它们会在模型重新上线后继续生效。`) : null
         )
       }
@@ -1457,7 +1453,7 @@ window.__ModuleLoader__.load({
         migrateSessionDirectory, wrapDirectory, selectDirectoryViaSession, patchDirectoryFor, disposeDirectoryPatch,
         attachModelDirectories, ensureCatalogForState, refreshSharedModelCatalog, catalogHasFakeModels,
         ensureAggregateCatalogForSelection, healSessionCatalog,
-        enabledAggregatesOf,
+        enabledAggregatesOf, aggregateMenuOptions,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel, effortOptionsFor,
         directoryView, updateDirectoryFilterState,
       },
@@ -1569,9 +1565,10 @@ window.__ModuleLoader__.load({
             id: 'model-fuse-image-guard',
             inject: injectDock,
           }, props => h(ErrorBoundary, null, h(ImageGuardDock, props))))
-          ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
-            name: 'conversation.input.dock',
+          ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+            name: 'conversation.input.right',
             id: 'model-fuse-aggregate-selector',
+            order: 10,
             inject: sessionId => ({
               sessionId,
               switchSessionModel: target => switchModel(sessionId, target),

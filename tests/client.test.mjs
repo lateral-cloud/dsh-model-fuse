@@ -109,7 +109,7 @@ function memoryStore(initial) {
 
 const plain = value => JSON.parse(JSON.stringify(value))
 
-test('client bundle parses, registers settings plus independent aggregate and image guard docks, with no quota UI', () => {
+test('client bundle parses, registers settings, a compact input-right aggregate selector and the image guard dock, with no quota UI', () => {
   const { exported, styles } = loadClient()
   const registered = []
   const ctx = {
@@ -135,12 +135,13 @@ test('client bundle parses, registers settings plus independent aggregate and im
   }
   exported.apply(ctx)
   const names = registered.map(item => item.options.name).sort()
-  assert.deepEqual(names, ['conversation.input.dock', 'conversation.input.dock', 'settings.section'])
-  const docks = registered.filter(item => item.options.name === 'conversation.input.dock')
-  const guard = docks.find(item => item.options.id === 'model-fuse-image-guard')
-  const aggregate = docks.find(item => item.options.id === 'model-fuse-aggregate-selector')
+  assert.deepEqual(names, ['conversation.input.dock', 'conversation.input.right', 'settings.section'])
+  const guard = registered.find(item => item.options.name === 'conversation.input.dock' && item.options.id === 'model-fuse-image-guard')
+  const aggregate = registered.find(item => item.options.name === 'conversation.input.right' && item.options.id === 'model-fuse-aggregate-selector')
   assert.ok(guard, 'image guard dock is registered')
-  assert.ok(aggregate, 'independent aggregate selector dock is registered')
+  assert.ok(aggregate, 'independent aggregate selector is registered before the native model selector')
+  assert.equal(aggregate.options.order, 10)
+  assert.equal(registered.some(item => item.options.name === 'conversation.input.dock' && item.options.id === 'model-fuse-aggregate-selector'), false, 'aggregate selector no longer occupies the full-width dock')
   assert.equal(typeof guard.options.inject, 'function')
   assert.equal(typeof aggregate.options.inject, 'function')
   assert.equal(typeof aggregate.component, 'function')
@@ -151,6 +152,26 @@ test('client bundle parses, registers settings plus independent aggregate and im
   assert.ok(styles.some(node => node.id === 'model-fuse-dock-style'), 'dock styles are installed')
   assert.equal(registered.some(item => String(item.options.id).includes('quota')), false, 'no quota slot remains')
   assert.equal(registered.some(item => String(item.options.name).includes('model.options') || String(item.options.name).includes('model.pane')), false, 'native model menu is left to the host')
+})
+
+test('aggregate selector menu contains only 无聚合 and enabled aggregate names', () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const options = t.aggregateMenuOptions({
+    aggregates: [
+      { id: 'main', name: '主力模型池', enabled: true, members: [{ process: 'a' }, { process: 'b' }], lastUsed: { provider: 'p', model: 'm' } },
+      { id: 'backup', name: '备用池', enabled: true, members: [{ process: 'c' }] },
+      { id: 'off', name: '停用池', enabled: false, members: [{ process: 'd' }] },
+      { id: 'empty', name: '空池', enabled: true, members: [] },
+    ],
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(options)), [
+    { value: '', label: '无聚合' },
+    { value: 'main', label: '主力模型池' },
+    { value: 'backup', label: '备用池' },
+  ])
+  assert.equal(options.some(option => /（|\(|成员|最近实际使用|原生模型/.test(option.label)), false)
+  assert.equal(options.every(option => Object.keys(option).sort().join(',') === 'label,value'), true)
 })
 
 test('session model requests post only to the session endpoint and carry reasoning effort', async () => {
