@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
 import { randomUUID } from 'node:crypto'
 import { PROVIDER_ID, keyOf } from '../lib/protocol.js'
+import { fakeModelId } from '../lib/fakes.js'
 import * as modelFuse from '../index.js'
 
 /**
@@ -132,7 +133,7 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
   }
 }
 
-test('real DSH: aggregate is listed natively, hidden members vanish from picker but still route', hostRuntime, async t => {
+test('real DSH: each aggregate member is a native fake model; real groups stay complete; fake selection picks the first attempt', hostRuntime, async t => {
   const fuse = await boot(t, {
     'our-free-model': [
       { id: 'free-a', name: 'Free A', context: 131072 },
@@ -156,7 +157,9 @@ test('real DSH: aggregate is listed natively, hidden members vanish from picker 
   assert.equal(hidden.status, 200)
   assert.equal(hidden.body.hidden.length, 2)
   let picker = await fuse.nativeCatalog()
-  assert.deepEqual(picker.groups.find(g => g.id === 'our-free-model').models.map(m => m.id), ['free-b'])
+  // Hiding is now applied by the browser's per-session directory view, not in
+  // the host catalog: an "无" session may need to keep a hidden current model.
+  assert.deepEqual(picker.groups.find(g => g.id === 'our-free-model').models.map(m => m.id), ['free-a', 'free-b', 'free-c'])
   // Hiding is presentation-only: the underlying LLM catalog and explicit routing are unchanged.
   assert.equal((await fuse.root.llm.listModels('our-free-model')).length, 3)
   let direct = []
@@ -175,36 +178,53 @@ test('real DSH: aggregate is listed natively, hidden members vanish from picker 
   picker = await fuse.nativeCatalog()
   const fusedGroup = picker.groups.find(g => g.id === PROVIDER_ID)
   assert.ok(fusedGroup)
-  assert.deepEqual(fusedGroup.models.map(m => m.id), [id])
-  assert.equal(fusedGroup.models[0].name, 'Main Pool')
+  const fakeA = fakeModelId(id, { provider: 'our-free-model', model: 'free-a' })
+  const fakeB = fakeModelId(id, { provider: 'our-free-model', model: 'free-b' })
+  const fakePro = fakeModelId(id, { provider: 'premium', model: 'pro' })
+  assert.deepEqual(fusedGroup.models.map(m => m.id), [fakeA, fakeB, fakePro])
+  assert.equal(fusedGroup.models[0].name, 'Main Pool · Free A')
+  assert.equal(fusedGroup.models[2].name, 'Main Pool · Premium Pro')
+  // Hidden real members are still members of the aggregate; hiding is only a
+  // "none" mode concern and must not remove fake models from the picker.
+  assert.equal(fusedGroup.models.some(m => m.name.includes('Free B')), true)
   const withPool = await fuse.call('GET', '/inventory')
   assert.equal(withPool.status, 200, JSON.stringify(withPool.body))
   const capabilities = withPool.body.aggregates.find(row => row.id === id)
   assert.equal(capabilities.available, true)
   assert.equal(capabilities.vision, true)
   assert.equal(capabilities.contextWindow, 200000)
-  // Model Fuse advertises the largest window and union of input modalities of its usable members.
-  // Routing does per-request admission against each member's own window instead of clipping the pool.
-  const resolved = await fuse.root.llm.resolveModelInfo(PROVIDER_ID, id)
-  assert.equal(resolved.context.contextWindow, 200000)
-  assert.deepEqual(resolved.inputModalities, ['text', 'image'])
+  // Every fake model advertises its own member's real window/modalities.
+  const resolvedA = await fuse.root.llm.resolveModelInfo(PROVIDER_ID, fakeA)
+  assert.equal(resolvedA.context.contextWindow, 131072)
+  assert.deepEqual(resolvedA.inputModalities, ['text'])
+  const resolvedPro = await fuse.root.llm.resolveModelInfo(PROVIDER_ID, fakePro)
+  assert.equal(resolvedPro.context.contextWindow, 200000)
+  assert.deepEqual(resolvedPro.inputModalities, ['text', 'image'])
   assert.equal(fuse.root.llm.providerRetryPolicy(PROVIDER_ID).maxRetries, 0)
-  const prepared = await fuse.root.llm.prepareCall({ provider: PROVIDER_ID, model: id })
+  const prepared = await fuse.root.llm.prepareCall({ provider: PROVIDER_ID, model: fakeA })
   assert.equal(typeof prepared.stream, 'function')
 
-  const first = await fuse.nativeStream(id, { sessionId: 'native-session-1' })
+  const first = await fuse.nativeStream(fakeA, { sessionId: 'native-session-1' })
   assert.equal(first.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'hello from free-a')
   assert.equal(first.at(-1).reason.kind, 'stop')
   assert.equal(fuse.calls.at(-1).provider, 'our-free-model')
   assert.equal(fuse.calls.at(-1).model, 'free-a')
+  // Choosing another fake model for the same session sets a different first
+  // attempt instead of pinning the session to the previous member.
+  await fuse.nativeStream(fakePro, { sessionId: 'native-session-1' })
+  assert.equal(fuse.calls.at(-1).provider, 'premium')
+  assert.equal(fuse.calls.at(-1).model, 'pro')
   const active = await fuse.call('GET', '/state')
-  assert.deepEqual(active.body.aggregates[0].active, { provider: 'our-free-model', model: 'free-a' })
+  const usedInventory = await fuse.call('GET', '/inventory')
+  assert.deepEqual(usedInventory.body.aggregates[0].lastUsed, {
+    provider: 'premium', model: 'pro', efforts: [], at: usedInventory.body.aggregates[0].lastUsed.at,
+  })
   assert.equal(active.body.aggregates[0].members[0].hidden, true)
 
   await fuse.call('POST', '/visibility', { provider: 'our-free-model', models: ['free-a', 'free-c'], hidden: false })
   picker = await fuse.nativeCatalog()
   assert.deepEqual(picker.groups.find(g => g.id === 'our-free-model').models.map(m => m.id), ['free-a', 'free-b', 'free-c'])
-  assert.deepEqual((await fuse.call('POST', '/visibility', { provider: PROVIDER_ID, models: [id] , hidden: true })).body.error.code, 'RESERVED_PROVIDER')
+  assert.deepEqual((await fuse.call('POST', '/visibility', { provider: PROVIDER_ID, models: [fakeA], hidden: true })).body.error.code, 'RESERVED_PROVIDER')
 })
 
 test('real DSH: quota wall rotates before output, cooling persists on disk, sticky member stays selected', hostRuntime, async t => {
@@ -330,7 +350,8 @@ test('real DSH: unloading the plugin removes the aggregate and restores native c
   assert.equal((await fuse.nativeCatalog()).groups.some(g => g.id === PROVIDER_ID), true)
   await fuse.call('POST', '/visibility', { provider: 'p1', models: ['a'], hidden: true })
   const base = await fuse.nativeCatalog()
-  assert.equal(base.groups.find(g => g.id === 'p1'), undefined)
+  // The host catalog keeps real groups complete; hiding is per-session in the browser.
+  assert.deepEqual(base.groups.find(g => g.id === 'p1').models.map(m => m.id), ['a'])
   const cleared = await fuse.call('POST', '/visibility/clear', {})
   assert.equal(cleared.body.hidden.length, 0)
   // Unloading removes LLM adapter route and no further model-fuse provider remains.
@@ -369,7 +390,7 @@ test('real DSH: configured providerName is used by the native model catalog', ho
   assert.equal(state.body.config.providerName, '模型聚合')
 })
 
-test('real DSH: preview is read-only and per-member effort reaches only that member in that session', hostRuntime, async t => {
+test('real DSH: fake models expose only aggregate-configured efforts and the effort of a call stays with its selected member', hostRuntime, async t => {
   const effortsA = {
     defaultEffort: 'medium',
     efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
@@ -386,46 +407,49 @@ test('real DSH: preview is read-only and per-member effort reaches only that mem
   })
   const created = await fuse.call('POST', '/aggregates', { aggregate: {
     name: 'Main Pool',
-    members: [{ provider: 'p1', model: 'a' }, { provider: 'p1', model: 'b' }],
+    members: [
+      { provider: 'p1', model: 'a', efforts: ['low', 'high'] },
+      { provider: 'p1', model: 'b', efforts: ['high'] },
+    ],
   } })
   assert.equal(created.status, 200, JSON.stringify(created.body))
   const id = created.body.aggregate.id
+  const fakeA = fakeModelId(id, { provider: 'p1', model: 'a' })
+  const fakeB = fakeModelId(id, { provider: 'p1', model: 'b' })
 
-  const before = await fuse.call('GET', '/preview?sessionId=session-effort')
+  const catalog = await fuse.nativeCatalog()
+  const fakeModels = new Map(catalog.groups.find(group => group.id === PROVIDER_ID).models.map(model => [model.id, model]))
+  // a allows low/high (its real default medium is not allowed, so the first
+  // allowed effort in real order is advertised); b allows only high.
+  assert.deepEqual(fakeModels.get(fakeA).reasoning.efforts.map(item => item.id), ['low', 'high'])
+  assert.equal(fakeModels.get(fakeA).reasoning.defaultEffort, 'low')
+  assert.deepEqual(fakeModels.get(fakeB).reasoning.efforts.map(item => item.id), ['high'])
+  assert.equal(fakeModels.get(fakeB).reasoning.defaultEffort, 'high')
+
+  const before = await fuse.call('GET', `/preview?sessionId=session-effort&model=${encodeURIComponent(fakeB)}`)
   assert.equal(before.status, 200, JSON.stringify(before.body))
   const first = before.body.aggregates.find(row => row.id === id)
-  assert.equal(first.next.model, 'a')
-  assert.equal(first.next.selectedEffort, null)
-  assert.deepEqual(JSON.parse(JSON.stringify(first.next.reasoning.efforts.map(item => item.id))), ['low', 'medium', 'high'])
+  assert.equal(first.next.provider, 'p1')
+  assert.equal(first.next.model, 'b')
+  assert.deepEqual(JSON.parse(JSON.stringify(first.next.efforts)), ['high'])
+  assert.deepEqual(JSON.parse(JSON.stringify(first.next.reasoning.efforts.map(item => item.id))), ['high'])
   const stateAfterPreview = await fuse.call('GET', '/state')
   assert.equal(stateAfterPreview.body.aggregates.find(row => row.id === id).sessions, 0, 'preview must not pin or activate a model')
 
-  const saved = await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: 'high' })
-  assert.equal(saved.status, 200, JSON.stringify(saved.body))
-  assert.equal(saved.body.effort, 'high')
-  assert.equal(saved.body.aggregates.find(row => row.id === id).next.selectedEffort, 'high')
-  assert.equal((await fuse.call('GET', '/preview?sessionId=other-session')).body.aggregates.find(row => row.id === id).next.selectedEffort, null)
+  // Session-level effort overrides are rejected: the allowed set lives in the
+  // aggregate definition, and the choice is part of selecting a fake model.
+  const fixed = await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: 'high' })
+  assert.equal(fixed.status, 403, JSON.stringify(fixed.body))
+  assert.equal(fixed.body.error.code, 'EFFORT_FIXED')
 
-  assert.equal((await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: 'ultra' })).body.error.code, 'UNSUPPORTED_EFFORT')
-  assert.equal((await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'missing', effort: 'high' })).body.error.code, 'MEMBER_NOT_FOUND')
-  assert.equal((await fuse.call('POST', '/effort', { sessionId: '', provider: 'p1', model: 'a', effort: 'high' })).body.error.code, 'INVALID_SESSION')
-
-  // The aggregate itself advertises no reasoning controls, so DSH passes no
-  // reasoningEffort here; the adapter substitutes the stored member override.
-  await fuse.nativeStream(id, { sessionId: 'session-effort' })
-  assert.equal(fuse.calls.at(-1).model, 'a')
-  assert.equal(fuse.calls.at(-1).reasoningEffort, 'high')
-
-  // A different session spreads to b and gets b's own default rather than s1's override.
-  await fuse.nativeStream(id, { sessionId: 'other-session' })
-  assert.equal(fuse.calls.at(-1).model, 'b')
-  // DSH fills each member's own default when the aggregate passes no override.
-  assert.equal(fuse.calls.at(-1).reasoningEffort, 'low')
-
-  const cleared = await fuse.call('POST', '/effort', { sessionId: 'session-effort', provider: 'p1', model: 'a', effort: null })
-  assert.equal(cleared.status, 200)
-  assert.equal(cleared.body.effort, null)
-  await fuse.nativeStream(id, { sessionId: 'session-effort' })
-  assert.equal(fuse.calls.at(-1).model, 'a')
-  assert.equal(fuse.calls.at(-1).reasoningEffort, 'medium')
+  await fuse.nativeStream(fakeA, { sessionId: 'session-effort', reasoningEffort: 'high' })
+  assert.deepEqual([fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['a', 'high'])
+  // Switching the same session to fake B changes the first attempt to b; the
+  // prior fake A choice does not pin the session to a.
+  await fuse.nativeStream(fakeB, { sessionId: 'session-effort', reasoningEffort: 'high' })
+  assert.deepEqual([fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['b', 'high'])
+  // DSH's native validation resolves an effort the selected fake model does
+  // not advertise to that fake model's advertised default; b advertises high.
+  await fuse.nativeStream(fakeB, { sessionId: 'session-effort', reasoningEffort: 'medium' })
+  assert.deepEqual([fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['b', 'high'])
 })

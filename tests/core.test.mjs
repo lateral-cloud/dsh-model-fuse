@@ -14,6 +14,7 @@ import { FuseLlmAdapter } from '../lib/adapter.js'
 import { Continuations } from '../lib/continuation.js'
 import { presentCatalog } from '../lib/catalog.js'
 import { SelectionLedger } from '../lib/selection.js'
+import { fakeModelId, resolveFakeRoute } from '../lib/fakes.js'
 
 function tempFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuse-store-'))
@@ -73,6 +74,12 @@ function harness(t, {
 async function collect(adapter, options) {
   const chunks = []
   for await (const chunk of adapter.stream('primary', options)) chunks.push(chunk)
+  return chunks
+}
+
+async function collectModel(adapter, model, options) {
+  const chunks = []
+  for await (const chunk of adapter.stream(model, options)) chunks.push(chunk)
   return chunks
 }
 
@@ -890,51 +897,74 @@ test('mid-answer timeout keeps partial output and queues a native continuation t
   assert.deepEqual(calls.slice(before).map(c => c.model), ['b'])
 })
 
-test('presentation catalog hides selected real models only, removes empty groups, adds enabled aggregates', async () => {
+test('presentation catalog keeps real groups complete and advertises one fake model per enabled aggregate member', async () => {
   const catalog = { default: {}, groups: [
     { id: 'our-free-model', name: 'Our Free Model', models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] },
     { id: 'hidden-all', name: 'Hidden all', models: [{ id: 'x', name: 'X' }] },
   ], failures: [], routableProviders: ['our-free-model', 'hidden-all'] }
-  const state = { hidden: [keyOf('our-free-model', 'a'), keyOf('hidden-all', 'x')], aggregates: [{ id: 'pool', name: '主力', description: '', enabled: true, members: [{ provider: 'our-free-model', model: 'a' }] }, { id: 'off', name: 'Off', enabled: false, members: [] }] }
-  const got = await presentCatalog(catalog, state, () => null)
-  assert.deepEqual(got.groups.map(g => g.id), ['our-free-model', PROVIDER_ID])
-  assert.deepEqual(got.groups[0].models.map(m => m.id), ['b'])
-  assert.deepEqual(got.groups[1].models.map(m => m.id), ['pool'])
+  const state = { hidden: [keyOf('our-free-model', 'a'), keyOf('hidden-all', 'x')], aggregates: [
+    { id: 'pool', name: '主力', description: '', enabled: true, members: [
+      { provider: 'our-free-model', model: 'a' }, { provider: 'our-free-model', model: 'b' },
+    ] },
+    { id: 'off', name: 'Off', enabled: false, members: [] },
+  ] }
+  const got = await presentCatalog(catalog, state, (provider, model) => ({
+    name: `${provider}:${model}`,
+    reasoning: { defaultEffort: 'low', efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+  }))
+  assert.deepEqual(got.groups.map(g => g.id), ['our-free-model', 'hidden-all', PROVIDER_ID])
+  // Hidden is a session-level view concern in the browser; the host catalog
+  // stays complete so "无" sessions can retain a currently hidden model.
+  assert.deepEqual(got.groups[0].models.map(m => m.id), ['a', 'b'])
+  assert.deepEqual(got.groups[1].models.map(m => m.id), ['x'])
+  const fakeIds = [fakeModelId('pool', state.aggregates[0].members[0]), fakeModelId('pool', state.aggregates[0].members[1])]
+  assert.deepEqual(got.groups[2].models.map(m => m.id), fakeIds)
+  assert.notEqual(fakeIds[0], fakeIds[1])
+  const [first] = got.groups[2].models
+  assert.match(first.name, /主力/)
+  assert.ok(first.description.includes('our-free-model/a'))
+  // The fake model has no aggregate-level thinking setting until configured.
+  assert.equal(first.reasoning, undefined)
   assert.equal(catalog.groups[0].models.length, 2)
   assert.equal(got.hiddenCount, 2)
+  assert.deepEqual(got.routableProviders, ['our-free-model', 'hidden-all', PROVIDER_ID])
 })
 
-test('catalog and adapter capabilities agree: only currently usable members advertise image input and window', async t => {
+test('each fake model advertises its member capabilities independently of transient cooldown', async t => {
   const { adapter, store } = harness(t, {
     members: [['vision', 'v'], ['fake', 'text']],
     windows: { v: 200000, text: 600000 },
     images: { v: ['text', 'image'], text: ['text'] },
   })
   const aggregate = store.getAggregate('primary')
+  const [visionMember, textMember] = aggregate.members
+  const fakeVision = fakeModelId('primary', visionMember)
+  const fakeText = fakeModelId('primary', textMember)
   const read = async () => {
-    const catalog = await presentCatalog({ groups: [], failures: [] }, store.snapshot(), () => null, 'Fuse',
-      row => adapter.capabilitiesOf(row, row.id))
-    const listed = catalog.groups.find(group => group.id === PROVIDER_ID).models.find(model => model.id === 'primary')
-    const caps = await adapter.capabilitiesOf(aggregate, 'primary')
-    return { listed, caps }
+    const catalog = await presentCatalog({ groups: [], failures: [] }, store.snapshot(),
+      (provider, model) => adapter.memberInfo({ provider, model }), 'Fuse')
+    const listed = new Map(catalog.groups.find(group => group.id === PROVIDER_ID).models.map(model => [model.id, model]))
+    const visionCaps = await adapter.capabilitiesOf(aggregate, fakeVision, visionMember)
+    const textCaps = await adapter.capabilitiesOf(aggregate, fakeText, textMember)
+    return { listed, visionCaps, textCaps }
   }
 
-  let { listed, caps } = await read()
-  assert.equal(caps.context.contextWindow, 600000)
-  assert.deepEqual(caps.inputModalities, ['text', 'image'])
-  assert.deepEqual(listed.inputModalities, ['text', 'image'])
+  let { listed, visionCaps, textCaps } = await read()
+  assert.equal(visionCaps.context.contextWindow, 200000)
+  assert.deepEqual(visionCaps.inputModalities, ['text', 'image'])
+  assert.equal(textCaps.context.contextWindow, 600000)
+  assert.deepEqual(textCaps.inputModalities, ['text'])
+  assert.deepEqual(listed.get(fakeVision).inputModalities, ['text', 'image'])
+  assert.equal(listed.get(fakeText).inputModalities, undefined)
+  assert.deepEqual(resolveFakeRoute(store.snapshot(), fakeVision), {
+    aggregate, member: visionMember, memberIndex: 0, fakeId: fakeVision, legacy: false,
+  })
 
   store.recordFailure('vision', 'v', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
-  ;({ listed, caps } = await read())
-  assert.equal(caps.context.contextWindow, 600000)
-  assert.deepEqual(caps.inputModalities, ['text'])
-  assert.equal(listed.inputModalities, undefined)
-
-  store.recordFailure('fake', 'text', { code: 'QUOTA_EXHAUSTED' }, { classification: { kind: 'quota' } })
-  ;({ listed, caps } = await read())
-  assert.equal(caps.context, undefined)
-  assert.deepEqual(caps.inputModalities, ['text'])
-  assert.equal(listed.inputModalities, undefined)
+  ;({ listed, visionCaps, textCaps } = await read())
+  assert.deepEqual(listed.get(fakeVision).inputModalities, ['text', 'image'])
+  assert.equal(visionCaps.context.contextWindow, 200000)
+  assert.equal(textCaps.context.contextWindow, 600000)
 })
 
 test('selection ledger bounds both LRU levels and reports ambiguous usage signatures as unknown', () => {
@@ -1124,7 +1154,7 @@ test('continuation fallback still checks context fitness after the preferred suc
   assert.equal(second.cont.history.at(-1).reason, 'no free member')
 })
 
-test('member effort overrides are validated, persisted, pruned with membership and scoped per session and member', async t => {
+test('aggregate members declare fixed multi-effort options; fake selection picks the first attempt and failover keeps each member honest', async t => {
   const reasoningA = {
     defaultEffort: 'medium',
     efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
@@ -1138,65 +1168,52 @@ test('member effort overrides are validated, persisted, pruned with membership a
   const h = harness(t, {
     file, infos,
     handlers: {
-      a: [{ type: 'text-delta', text: 'from a' }, { type: 'finish', reason: { kind: 'stop' } }],
-      b: [{ type: 'text-delta', text: 'from b' }, { type: 'finish', reason: { kind: 'stop' } }],
-    },
-  })
-
-  assert.throws(() => h.store.setMemberEffort('', { provider: 'fake', model: 'a' }, 'high'), { code: 'INVALID_SESSION' })
-  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'missing' }, 'high'), { code: 'MEMBER_NOT_FOUND' })
-  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, '   '), { code: 'INVALID_EFFORT' })
-  assert.throws(() => h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 123), { code: 'INVALID_EFFORT' })
-
-  h.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
-  h.store.setMemberEffort('s1', { provider: 'fake', model: 'b' }, 'high')
-  assert.equal(h.store.memberEffort('s1', 'fake', 'a'), 'high')
-  assert.equal(h.store.memberEffort('other', 'fake', 'a'), null)
-  await h.store.flush()
-  const reloaded = new FuseStore({ file, logger: { warn() {}, info() {} } })
-  assert.equal(reloaded.memberEffort('s1', 'fake', 'b'), 'high')
-
-  // Session s1 pins to a; s2 spreads to b. Neither session sees the other's override.
-  await collect(h.adapter, { messages: [{ role: 'user', content: 'one' }], sessionId: 's1' })
-  await collect(h.adapter, { messages: [{ role: 'user', content: 'two' }], sessionId: 's2' })
-  assert.equal(h.calls[0].model, 'a')
-  assert.equal(h.calls[0].reasoningEffort, 'high')
-  assert.equal(h.calls[1].model, 'b')
-  assert.equal(h.calls[1].reasoningEffort, undefined)
-
-  // Overrides belong to a member key: failover to b in s1 applies b's own override.
-  const failover = harness(t, {
-    members: [['fake', 'a'], ['fake', 'b']],
-    infos,
-    handlers: {
       a: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA_EXHAUSTED', status: 429, message: 'used up' } } }],
       b: [{ type: 'text-delta', text: 'from b' }, { type: 'finish', reason: { kind: 'stop' } }],
     },
   })
-  failover.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
-  failover.store.setMemberEffort('s1', { provider: 'fake', model: 'b' }, 'high')
-  await collect(failover.adapter, { messages: [{ role: 'user', content: 'fail over' }], sessionId: 's1' })
-  assert.deepEqual(failover.calls.map(call => [call.model, call.reasoningEffort]), [['a', 'high'], ['b', 'high']])
-
-  // Clearing the override returns to the member's own default; unsupported stored ids are ignored by the adapter.
-  const single = harness(t, {
-    members: [['fake', 'a']], infos,
-    handlers: { a: [{ type: 'text-delta', text: 'ok' }, { type: 'finish', reason: { kind: 'stop' } }] },
+  h.store.saveAggregate({
+    id: 'primary', name: '主力',
+    members: [
+      { provider: 'fake', model: 'a', efforts: ['high', 'low', 'high', ' '] },
+      { provider: 'fake', model: 'b', efforts: ['high'] },
+    ],
   })
-  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'high')
-  await collect(single.adapter, { messages: [{ role: 'user', content: 'with override' }], sessionId: 's1' })
-  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, null)
-  await collect(single.adapter, { messages: [{ role: 'user', content: 'cleared' }], sessionId: 's1' })
-  assert.equal(single.calls[0].reasoningEffort, 'high')
-  assert.equal(single.calls[1].reasoningEffort, undefined)
-  single.store.setMemberEffort('s1', { provider: 'fake', model: 'a' }, 'unsupported')
-  await collect(single.adapter, { messages: [{ role: 'user', content: 'unsupported' }], sessionId: 's1' })
-  assert.equal(single.calls[2].reasoningEffort, undefined)
+  const aggregate = h.store.getAggregate('primary')
+  assert.deepEqual(aggregate.members[0].efforts, ['high', 'low'])
+  assert.deepEqual(aggregate.members[1].efforts, ['high'])
+  await h.store.flush()
+  const reloaded = new FuseStore({ file, logger: { warn() {}, info() {} } })
+  assert.deepEqual(reloaded.getAggregate('primary').members.map(member => member.efforts), [['high', 'low'], ['high']])
 
-  // Removing a member or aggregate removes its now-orphaned overrides.
-  h.store.saveAggregate({ id: 'primary', name: 'primary', members: [{ provider: 'fake', model: 'a' }] })
-  assert.equal(h.store.memberEffort('s1', 'fake', 'a'), 'high')
-  assert.equal(h.store.memberEffort('s1', 'fake', 'b'), null)
-  h.store.deleteAggregate('primary')
-  assert.equal(h.store.snapshot().memberEfforts.length, 0)
+  const fakeA = fakeModelId('primary', aggregate.members[0])
+  const fakeB = fakeModelId('primary', aggregate.members[1])
+  const catalog = await presentCatalog({ groups: [], failures: [] }, h.store.snapshot(),
+    (provider, model) => h.adapter.memberInfo({ provider, model }), 'Fuse')
+  const models = new Map(catalog.groups.find(group => group.id === PROVIDER_ID).models.map(model => [model.id, model]))
+  // a's real default is medium, which it did not allow: the advertised default
+  // falls back to the first allowed effort in the real model's order (low).
+  assert.deepEqual(models.get(fakeA).reasoning.efforts.map(effort => effort.id), ['low', 'high'])
+  assert.equal(models.get(fakeA).reasoning.defaultEffort, 'low')
+  assert.deepEqual(models.get(fakeB).reasoning.efforts.map(effort => effort.id), ['high'])
+  assert.equal(models.get(fakeB).reasoning.defaultEffort, 'high')
+
+  // Choosing concrete fake A sets the first attempt. The requested effort is
+  // honoured by a and, when a fails, by fallback b too because b supports it.
+  await collectModel(h.adapter, fakeA, { messages: [{ role: 'user', content: 'go' }], sessionId: 's1', reasoningEffort: 'high' })
+  assert.deepEqual(h.calls.map(call => [call.model, call.reasoningEffort]), [['a', 'high'], ['b', 'high']])
+  const lastUsed = h.store.lastUsedOf('primary')
+  assert.equal(lastUsed.provider, 'fake')
+  assert.equal(lastUsed.model, 'b')
+
+  // A supported effort from the fake B choice reaches b; EFFORT is never
+  // applied to a member that doesn't support it (falls back to b's own default).
+  h.calls.length = 0
+  await collectModel(h.adapter, fakeB, { messages: [{ role: 'user', content: 'unsupported' }], sessionId: 's2', reasoningEffort: 'medium' })
+  assert.deepEqual(h.calls.map(call => [call.model, call.reasoningEffort]), [['b', 'low']])
+
+  // Thinking strength is fixed by the aggregate definition: there is no
+  // session-level override consulted by the adapter.
+  await collectModel(h.adapter, fakeB, { messages: [{ role: 'user', content: 'ignored override' }], sessionId: 's3', reasoningEffort: 'low' })
+  assert.deepEqual(h.calls.map(call => [call.model, call.reasoningEffort]), [['b', 'low'], ['b', 'low']])
 })

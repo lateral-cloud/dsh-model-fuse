@@ -15,6 +15,7 @@ import { FuseLlmAdapter } from './lib/adapter.js'
 import { presentCatalog } from './lib/catalog.js'
 import { Continuations } from './lib/continuation.js'
 import { createApi } from './lib/http.js'
+import { fakeModelId } from './lib/fakes.js'
 
 export const name = 'model-fuse'
 export const inject = ['llm']
@@ -62,8 +63,7 @@ function installCatalogFilter(controller, adapter) {
     const full = await original.apply(target, args)
     if (full === null || typeof full !== 'object' || !Array.isArray(full.groups)) return full
     return await presentCatalog(
-      full, adapter.deps.store.snapshot(), () => null, adapter.deps.providerName,
-      aggregate => adapter.capabilitiesOf(aggregate, aggregate.id),
+      full, adapter.deps.store.snapshot(), (provider, model) => adapter.memberInfo({ provider, model }), adapter.deps.providerName,
     )
   }
   // Cordis returns a traced per-reader proxy. Assigning to the proxy would
@@ -172,6 +172,7 @@ export function apply(ctx, config = {}) {
           const quota = ownQuota ?? providerHold
           return {
             ...member,
+            fakeId: fakeModelId(aggregate.id, member),
             active: key === active,
             available: store.memberAvailable(member.provider, member.model, now),
             quota,

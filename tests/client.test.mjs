@@ -282,10 +282,14 @@ test('image guard helpers match the host capability contract and exclude hidden 
       },
     ],
     aggregates: [
-      { id: 'pool-v', name: 'Vision Pool', available: true, vision: true, contextWindow: 256000 },
-      { id: 'pool-text', name: 'Text Pool', available: true, vision: false },
-      { id: 'pool-down', name: 'Down Pool', available: false, vision: true },
-      { id: 'pool-r', name: 'Risk Pool', available: true, vision: true },
+      { id: 'pool-v', name: 'Vision Pool', available: true, vision: true, contextWindow: 256000,
+        members: [{ fakeId: 'pool-v--v', provider: 'vision', model: 'v' }] },
+      { id: 'pool-text', name: 'Text Pool', available: true, vision: false,
+        members: [{ fakeId: 'pool-text--text', provider: 'text-provider', model: 'text-only' }] },
+      { id: 'pool-down', name: 'Down Pool', available: false, vision: true,
+        members: [{ fakeId: 'pool-down--v', provider: 'vision', model: 'v' }] },
+      { id: 'pool-r', name: 'Risk Pool', available: true, vision: true,
+        members: [{ fakeId: 'pool-r--risk', provider: 'risk-provider', model: 'risk-v' }] },
     ],
   }
 
@@ -295,10 +299,10 @@ test('image guard helpers match the host capability contract and exclude hidden 
   })
   assert.equal(t.modelCapability({ provider: 'text-provider', model: 'vision-local' }, state, inventory).vision, true)
   assert.equal(t.modelCapability({ provider: 'text-provider', model: 'unknown' }, state, inventory).known, false)
-  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v' }, state, inventory).vision, true)
-  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-text' }, state, inventory).vision, false)
-  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-down' }, state, inventory).vision, false)
-  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v' }, state, { ...inventory, aggregates: undefined }).known, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v--v' }, state, inventory).vision, true)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-text--text' }, state, inventory).vision, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-down--v' }, state, inventory).vision, false)
+  assert.equal(t.modelCapability({ provider: 'model-fuse', model: 'pool-v--v' }, state, { ...inventory, aggregates: undefined }).known, false)
 
   assert.equal(t.memberIsHeld(state, 'text-provider', 'cooling-vision'), true)
   assert.equal(t.memberIsHeld(state, 'risk-provider', 'risk-v'), true)
@@ -311,23 +315,20 @@ test('image guard helpers match the host capability contract and exclude hidden 
     JSON.stringify(['text-provider', 'vision-local']),
     JSON.stringify(['vision', 'v']),
     JSON.stringify(['vision', 'expired']),
-    JSON.stringify(['model-fuse', 'pool-v']),
-    JSON.stringify(['model-fuse', 'pool-r']),
   ])
   // Same-provider alternates come first; hidden/cooling/provider-held models never appear.
   assert.equal(candidates[0].provider, 'text-provider')
   assert.ok(!keys.includes(JSON.stringify(['text-provider', 'hidden-vision'])))
   assert.ok(!keys.includes(JSON.stringify(['text-provider', 'cooling-vision'])))
   assert.ok(!keys.includes(JSON.stringify(['risk-provider', 'risk-v'])))
-  assert.ok(!keys.includes(JSON.stringify(['model-fuse', 'pool-text'])))
-  assert.ok(!keys.includes(JSON.stringify(['model-fuse', 'pool-down'])))
+  assert.ok(!keys.some(key => JSON.parse(key)[0] === 'model-fuse'))
 
-  assert.equal(t.selectionLabel({ provider: 'model-fuse', model: 'pool-v' }, { ...state, config: { providerName: '模型聚合' } }, inventory), '模型聚合 · Vision Pool')
+  assert.equal(t.selectionLabel({ provider: 'model-fuse', model: 'pool-v--v' }, { ...state, config: { providerName: '模型聚合' } }, inventory), '模型聚合 · Vision Pool / V')
   assert.equal(t.selectionLabel(textSelection, state, inventory), 'Text Provider · Text Only')
   assert.equal(t.selectionLabel(null, state, inventory), '')
 })
 
-test('effort helpers describe member defaults, per-session overrides and aggregate-only previews', () => {
+test('effort helpers describe aggregate-defined thinking options and fake-model previews', () => {
   const { exported } = loadClient()
   const t = exported.__test
   const reasoning = {
@@ -337,17 +338,121 @@ test('effort helpers describe member defaults, per-session overrides and aggrega
   assert.equal(t.effortName(reasoning, 'high'), 'High')
   assert.equal(t.effortName(reasoning, 'missing'), null)
   assert.equal(t.effortName(null, 'high'), null)
-  assert.equal(t.effortSummary(reasoning, null), '思考强度：Medium（模型默认）')
-  assert.equal(t.effortSummary(reasoning, 'high'), '思考强度：High（本会话）')
-  assert.equal(t.effortSummary(reasoning, 'missing'), '思考强度：Medium（模型默认）')
-  assert.equal(t.effortSummary({ efforts: [{ id: 'low', name: 'Low' }] }, null), '思考强度：模型默认')
+  assert.equal(t.effortSummary(reasoning, null), '可选思考强度：Low / Medium / High（聚合定义）')
+  assert.equal(t.effortSummary(reasoning, 'high'), '可选思考强度：Low / Medium / High（聚合定义）')
+  assert.equal(t.effortSummary(reasoning, 'missing'), '可选思考强度：Low / Medium / High（聚合定义）')
+  assert.equal(t.effortSummary({ efforts: [{ id: 'low', name: 'Low' }] }, null), '可选思考强度：Low（聚合定义）')
   assert.equal(t.effortSummary(null, null), '')
 
   const next = { provider: 'p1', model: 'a', name: 'A', providerName: 'Provider 1', reasoning, selectedEffort: 'high' }
   const preview = { aggregates: [{ id: 'pool', next }] }
   assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'pool' }), next)
+  assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'pool--1-a' }), next)
   assert.equal(t.previewNextOf(preview, { provider: 'other', model: 'pool' }), null)
   assert.equal(t.previewNextOf(preview, { provider: 'model-fuse', model: 'missing' }), null)
   assert.equal(t.previewNextOf({ aggregates: [{ id: 'down', next: null }] }, { provider: 'model-fuse', model: 'down' }), null)
   assert.equal(t.previewNextOf(null, { provider: 'model-fuse', model: 'pool' }), null)
+})
+
+test('per-session directory view shows only one aggregate mode or unhidden real models and retains a hidden current model', () => {
+  const { exported } = loadClient()
+  const t = exported.__test
+  const key = (provider, model) => JSON.stringify([provider, model])
+  const plain = value => JSON.parse(JSON.stringify(value))
+  const update = (hidden, aggregates) => t.updateDirectoryFilterState({
+    providerId: 'model-fuse', hidden, aggregates,
+  })
+  update([key('p', 'a'), key('p', 'b')], [
+    { id: 'pool', name: 'Pool', enabled: true, members: [
+      { provider: 'p', model: 'a', fakeId: 'pool--a' }, { provider: 'p', model: 'b', fakeId: 'pool--b' },
+    ] },
+    { id: 'off', name: 'Off', enabled: false, members: [{ provider: 'p', model: 'a', fakeId: 'off--a' }] },
+  ])
+  const base = {
+    groups: [
+      { id: 'p', name: 'P', models: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] },
+      { id: 'model-fuse', name: 'Fuse', models: [{ id: 'pool--a' }, { id: 'pool--b' }, { id: 'off--a' }] },
+    ],
+    failures: [],
+  }
+  const fakeSelection = { provider: 'model-fuse', model: 'pool--b' }
+  const aggregateView = t.directoryView('s1', { ...base, current: fakeSelection })
+  assert.deepEqual(plain(aggregateView.groups.map(group => group.id)), ['model-fuse'])
+  assert.deepEqual(plain(aggregateView.groups[0].models.map(model => model.id)), ['pool--a', 'pool--b'])
+  assert.equal(aggregateView.routable, true)
+  assert.equal(aggregateView.groups.some(group => group.id === 'p'), false)
+  // Selecting a fake model of a disabled aggregate is not aggregate mode:
+  // nothing from model-fuse is shown and the "none" real-model rules apply.
+  const otherFake = t.directoryView('s1', { ...base, current: { provider: 'model-fuse', model: 'off--a' } })
+  assert.deepEqual(plain(otherFake.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(otherFake.groups[0].models.map(model => model.id)), ['c'])
+  assert.equal(otherFake.routable, false)
+
+  // "None" mode: hidden removes only non-current real models, and never keeps
+  // the aggregate section around, even if another aggregate is enabled.
+  const noneCurrentHidden = t.directoryView('s2', { ...base, current: { provider: 'p', model: 'a' } })
+  assert.deepEqual(plain(noneCurrentHidden.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(noneCurrentHidden.groups[0].models.map(model => model.id)), ['a', 'c'])
+  assert.equal(noneCurrentHidden.routable, true)
+  assert.equal(noneCurrentHidden.groups.find(group => group.id === 'p').models.some(model => model.id === 'b'), false)
+  const noneCurrentVisible = t.directoryView('s3', { ...base, current: { provider: 'p', model: 'c' } })
+  assert.deepEqual(plain(noneCurrentVisible.groups[0].models.map(model => model.id)), ['c'])
+
+  // Pending selection (switch in flight) drives the view like the current one.
+  const pendingAggregate = t.directoryView('s4', { ...base, current: { provider: 'p', model: 'c' }, pending: fakeSelection })
+  assert.deepEqual(plain(pendingAggregate.groups.map(group => group.id)), ['model-fuse'])
+
+  // Disabling/deleting every aggregate restores hidden filtering for "none";
+  // a stale fake-model current selection has no aggregate section to show.
+  update([key('p', 'a')], [])
+  const noAggregates = t.directoryView('s5', { ...base, current: { provider: 'model-fuse', model: 'pool--a' } })
+  assert.deepEqual(plain(noAggregates.groups.map(group => group.id)), ['p'])
+  assert.deepEqual(plain(noAggregates.groups[0].models.map(model => model.id)), ['b', 'c'])
+  assert.equal(noAggregates.routable, false)
+})
+
+test('fake model helpers use the aggregate member identity instead of legacy aggregate ids', () => {
+  const { exported } = loadClient('5.0.0-fixture')
+  const t = exported.__test
+  const selection = { provider: 'model-fuse', model: 'pool--b' }
+  const state = {
+    providerId: 'model-fuse',
+    aggregates: [{
+      id: 'pool', name: 'Pool', enabled: true, members: [
+        { provider: 'p', model: 'a', fakeId: 'pool--a', efforts: ['high'] },
+        { provider: 'p', model: 'b', fakeId: 'pool--b', efforts: [] },
+      ],
+    }],
+    hidden: [JSON.stringify(['p', 'a'])],
+  }
+  const inventory = {
+    groups: [{ id: 'p', name: 'Real Provider', models: [
+      { id: 'a', name: 'Alpha', vision: false },
+      { id: 'b', name: 'Beta', vision: true },
+    ] }],
+    aggregates: [{
+      id: 'pool', name: 'Pool', available: true, vision: true, contextWindow: 128000,
+      members: [
+        { provider: 'p', model: 'a', fakeId: 'pool--a' },
+        { provider: 'p', model: 'b', fakeId: 'pool--b' },
+      ],
+      lastUsed: { provider: 'p', model: 'a', at: 10 },
+    }],
+  }
+  const capability = t.modelCapability(selection, state, inventory)
+  assert.equal(capability.known, true)
+  assert.equal(capability.aggregate, true)
+  assert.equal(capability.vision, true)
+  assert.equal(capability.contextWindow, 128000)
+
+  // An image draft on an aggregate may switch to a concrete visible vision
+  // model; candidates never contain legacy aggregate ids.
+  const candidates = t.imageSwitchCandidates(state, inventory, selection)
+  assert.deepEqual(JSON.parse(JSON.stringify(candidates.map(item => [item.provider, item.model]))), [['p', 'b']])
+  assert.equal(candidates.some(item => item.provider === 'model-fuse'), false)
+  assert.equal(t.selectionLabel(selection, state, inventory), 'Model Fuse · Pool / Beta')
+
+  const info = t.currentModelInfo(selection, state, inventory)
+  assert.equal(info.aggregate.id, 'pool')
+  assert.deepEqual(JSON.parse(JSON.stringify(info.actual)), { provider: 'p', model: 'a', providerName: 'Real Provider', modelName: 'Alpha' })
 })

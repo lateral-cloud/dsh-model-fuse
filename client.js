@@ -35,6 +35,11 @@ window.__ModuleLoader__.load({
     }
 
     const keyOf = (provider, model) => JSON.stringify([provider, model])
+    const aggregateIdOfFake = model => {
+      if (typeof model !== 'string') return null
+      const marker = model.indexOf('--')
+      return marker > 0 ? model.slice(0, marker) : model
+    }
     const fmtContext = n => n >= 1024 ? `${Math.round(n / 1024)}K` : String(n)
     function fmtRemaining(ms) {
       if (!Number.isFinite(ms) || ms <= 0) return '即将恢复'
@@ -235,8 +240,10 @@ window.__ModuleLoader__.load({
         api('/state', { method: 'GET', headers: {} }),
         api('/inventory', { method: 'GET', headers: {} }),
       ])
+      const state = results[0].status === 'fulfilled' ? results[0].value : null
+      if (state) updateDirectoryFilterState(state)
       return {
-        state: results[0].status === 'fulfilled' ? results[0].value : null,
+        state,
         inventory: results[1].status === 'fulfilled' ? results[1].value : null,
       }
     }
@@ -266,19 +273,22 @@ window.__ModuleLoader__.load({
       let aggregate = null
       let actual = null
       if (state && state.providerId === selection.provider && Array.isArray(state.aggregates)) {
-        aggregate = state.aggregates.find(item => item && item.id === selection.model) || null
-        if (aggregate && aggregate.active) {
+        aggregate = state.aggregates.find(item => item && item.id === aggregateIdOfFake(selection.model)) || null
+        const invRow = inventory && Array.isArray(inventory.aggregates)
+          ? inventory.aggregates.find(item => item && item.id === (aggregate && aggregate.id)) : null
+        const active = (invRow && invRow.lastUsed) || (aggregate && aggregate.active)
+        if (aggregate && active) {
           const activeGroup = inventory && Array.isArray(inventory.groups)
-            ? inventory.groups.find(item => item && item.id === aggregate.active.provider)
+            ? inventory.groups.find(item => item && item.id === active.provider)
             : null
           const activeModel = activeGroup && Array.isArray(activeGroup.models)
-            ? activeGroup.models.find(item => item && item.id === aggregate.active.model)
+            ? activeGroup.models.find(item => item && item.id === active.model)
             : null
           actual = {
-            provider: aggregate.active.provider,
-            model: aggregate.active.model,
-            providerName: activeGroup ? activeGroup.name : aggregate.active.provider,
-            modelName: activeModel ? activeModel.name : aggregate.active.model,
+            provider: active.provider,
+            model: active.model,
+            providerName: activeGroup ? activeGroup.name : active.provider,
+            modelName: activeModel ? activeModel.name : active.model,
           }
         }
       }
@@ -298,18 +308,276 @@ window.__ModuleLoader__.load({
       return row ? (row.name || row.id) : null
     }
 
-    function effortSummary(reasoning, selectedEffort) {
+    function effortSummary(reasoning) {
       if (!reasoning || !Array.isArray(reasoning.efforts) || reasoning.efforts.length === 0) return ''
-      const selectedLabel = selectedEffort ? effortName(reasoning, selectedEffort) : null
-      if (selectedLabel) return `思考强度：${selectedLabel}（本会话）`
-      const defaultLabel = reasoning.defaultEffort ? effortName(reasoning, reasoning.defaultEffort) : null
-      return defaultLabel ? `思考强度：${defaultLabel}（模型默认）` : '思考强度：模型默认'
+      const names = reasoning.efforts.map(effort => effort.name || effort.id).filter(Boolean).join(' / ')
+      return `可选思考强度：${names}（聚合定义）`
     }
 
     function previewNextOf(preview, selection) {
       if (!preview || !selection || selection.provider !== 'model-fuse' || !Array.isArray(preview.aggregates)) return null
-      const row = preview.aggregates.find(item => item && item.id === selection.model)
+      const row = preview.aggregates.find(item => item && item.id === aggregateIdOfFake(selection.model))
       return row && row.next ? row.next : null
+    }
+
+    // ------------------------------------------------------------------
+    // Session-scoped model picker view.
+    // The native model directory is shared by the composer picker and /model.
+    // Each directory instance belongs to one session; wrap its store so the
+    // visible groups follow that session's mode ("无" or one aggregate).
+    // ------------------------------------------------------------------
+    const DIRECTORY_FILTER = {
+      ready: false,
+      providerId: 'model-fuse',
+      hidden: [],
+      aggregates: [],
+      listeners: new Set(),
+    }
+
+    function updateDirectoryFilterState(state) {
+      if (!state || !Array.isArray(state.aggregates)) return
+      DIRECTORY_FILTER.providerId = state.providerId || 'model-fuse'
+      DIRECTORY_FILTER.hidden = Array.isArray(state.hidden) ? state.hidden.slice() : []
+      DIRECTORY_FILTER.aggregates = state.aggregates.map(row => ({
+        id: row.id,
+        name: row.name,
+        enabled: row.enabled !== false,
+        members: (Array.isArray(row.members) ? row.members : [])
+          .filter(member => member && member.fakeId)
+          .map(member => ({ provider: member.provider, model: member.model, effort: member.effort, fakeId: member.fakeId })),
+      }))
+      DIRECTORY_FILTER.ready = true
+      for (const listener of [...DIRECTORY_FILTER.listeners]) {
+        try { listener() } catch { /* keep notifying other sessions */ }
+      }
+    }
+
+    function findFakeAggregate(modelId) {
+      const aggregateId = aggregateIdOfFake(modelId)
+      return DIRECTORY_FILTER.aggregates.find(row => row.id === aggregateId) || null
+    }
+
+    function directoryModeOf(state) {
+      const selected = (state && (state.pending || state.current)) || null
+      if (!selected) return { kind: 'none', aggregate: null, selected: null }
+      if (selected.provider === DIRECTORY_FILTER.providerId) {
+        const aggregate = findFakeAggregate(selected.model)
+        if (aggregate && aggregate.enabled !== false && aggregate.members.length > 0) {
+          return { kind: 'aggregate', aggregate, selected }
+        }
+      }
+      return { kind: 'none', aggregate: null, selected }
+    }
+
+    function directoryHasModel(state, selection) {
+      if (!state || !Array.isArray(state.groups) || !selection) return false
+      return state.groups.some(group => group && group.id === selection.provider
+        && Array.isArray(group.models) && group.models.some(model => model && model.id === selection.model))
+    }
+
+    function directoryView(sessionId, state) {
+      if (!state || !DIRECTORY_FILTER.ready) return state
+      const groups = Array.isArray(state.groups) ? state.groups : []
+      const pid = DIRECTORY_FILTER.providerId
+      const selected = (state.pending || state.current) || null
+      const base = { ...state, failures: Array.isArray(state.failures) ? state.failures : [] }
+      if (selected && selected.provider === pid) {
+        const aggregate = findFakeAggregate(selected.model)
+        if (aggregate && aggregate.enabled !== false && aggregate.members.length > 0) {
+          const fuseGroup = groups.find(group => group && group.id === pid)
+          const allowed = new Set(aggregate.members.map(member => member.fakeId))
+          const models = fuseGroup && Array.isArray(fuseGroup.models)
+            ? fuseGroup.models.filter(model => allowed.has(model.id)) : []
+          const visibleGroup = fuseGroup ? { ...fuseGroup, models } : { id: pid, name: 'Model Fuse', models: [] }
+          return {
+            ...base,
+            groups: models.length > 0 ? [visibleGroup] : [],
+            routable: models.some(model => model.id === selected.model),
+          }
+        }
+      }
+      const hidden = new Set(DIRECTORY_FILTER.hidden)
+      const selectedReal = selected && selected.provider !== pid
+        ? JSON.stringify([selected.provider, selected.model]) : null
+      const realGroups = []
+      for (const group of groups) {
+        if (!group || group.id === pid || !Array.isArray(group.models)) continue
+        const models = group.models.filter(model => {
+          const key = JSON.stringify([group.id, model.id])
+          // A hidden model is hidden from new picks. If it is already the
+          // session's current model it must stay visible so deleting "none"
+          // mode never silently changes the current model.
+          return !hidden.has(key) || key === selectedReal
+        })
+        if (models.length > 0) realGroups.push(models.length === group.models.length ? group : { ...group, models })
+      }
+      const out = { ...base, groups: realGroups }
+      if (selected) out.routable = directoryHasModel({ groups: realGroups }, selected)
+      return out
+    }
+
+    const LAST_REAL_PREFIX = 'model-fuse:last-real:'
+
+    function rememberRealSelection(sessionId, selection) {
+      if (!sessionId || !selection || !selection.provider || !selection.model) return
+      try { if (typeof localStorage !== 'undefined') localStorage.setItem(LAST_REAL_PREFIX + sessionId, JSON.stringify([selection.provider, selection.model])) } catch { /* optional */ }
+    }
+
+    function recalledRealSelection(sessionId, state) {
+      try {
+        if (typeof localStorage === 'undefined') return null
+        const raw = localStorage.getItem(LAST_REAL_PREFIX + sessionId)
+        if (!raw) return null
+        const [provider, model] = JSON.parse(raw)
+        const candidate = { provider, model }
+        return directoryHasModel(state, candidate) ? candidate : null
+      } catch { return null }
+    }
+
+    function fallbackRealSelection(sessionId, state) {
+      const recalled = recalledRealSelection(sessionId, state)
+      if (recalled) return recalled
+      const hidden = new Set(DIRECTORY_FILTER.hidden)
+      const pid = DIRECTORY_FILTER.providerId
+      let firstHidden = null
+      for (const group of (Array.isArray(state.groups) ? state.groups : [])) {
+        if (!group || group.id === pid || !Array.isArray(group.models)) continue
+        for (const model of group.models) {
+          const candidate = { provider: group.id, model: model.id }
+          if (!hidden.has(JSON.stringify([group.id, model.id]))) return candidate
+          if (!firstHidden) firstHidden = candidate
+        }
+      }
+      return firstHidden
+    }
+
+    const directoryPatch = {
+      targets: new Set(),
+      wrappers: new Map(),
+      cleanup: [],
+      originalFor: new WeakMap(),
+    }
+    const inFlightMigrations = new Set()
+
+    function migrateSessionDirectory(real, sessionId) {
+      if (!DIRECTORY_FILTER.ready || !real || !real.store) return
+      let state
+      try { state = real.store.getSnapshot() } catch { return }
+      const current = state && state.current
+      if (!current) return
+      const pid = DIRECTORY_FILTER.providerId
+      if (current.provider !== pid) {
+        if (directoryHasModel(state, current)) rememberRealSelection(sessionId, current)
+        return
+      }
+      const aggregate = findFakeAggregate(current.model)
+      if (aggregate && aggregate.enabled !== false && aggregate.members.length > 0) {
+        if (aggregate.members.some(member => member.fakeId === current.model)) return
+        // The aggregate still exists but the selected member was removed or
+        // renamed: migrate within the same aggregate to its default fake model.
+        const target = { provider: pid, model: aggregate.members[0].fakeId }
+        if (inFlightMigrations.has(sessionId)) return
+        inFlightMigrations.add(sessionId)
+        Promise.resolve().then(() => real.select(target)).catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
+        return
+      }
+      // The aggregate was deleted or disabled: fall back to the session's last
+      // real model if it still exists, otherwise the first visible real model.
+      const target = fallbackRealSelection(sessionId, state)
+      if (!target || inFlightMigrations.has(sessionId)) return
+      inFlightMigrations.add(sessionId)
+      Promise.resolve().then(() => real.select(target)).catch(() => {}).finally(() => inFlightMigrations.delete(sessionId))
+    }
+
+    function wrapDirectory(real, sessionId) {
+      if (!real || !real.store) return real
+      const existing = directoryPatch.wrappers.get(real)
+      if (existing) return existing
+      let cached = null
+      let dirty = true
+      const listeners = new Set()
+      const emit = () => {
+        dirty = true
+        for (const listener of [...listeners]) {
+          try { listener() } catch { /* subscriber errors must not break the store */ }
+        }
+      }
+      const source = real.store
+      const viewStore = {
+        getSnapshot: () => {
+          if (dirty) {
+            cached = directoryView(sessionId, source.getSnapshot())
+            dirty = false
+          }
+          return cached
+        },
+        subscribe: listener => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      }
+      const onSource = () => {
+        emit()
+        migrateSessionDirectory(real, sessionId)
+      }
+      const onFilter = () => {
+        emit()
+        migrateSessionDirectory(real, sessionId)
+      }
+      const offSource = source.subscribe(onSource)
+      DIRECTORY_FILTER.listeners.add(onFilter)
+      const cleanup = () => {
+        try { offSource() } catch { /* ignore */ }
+        DIRECTORY_FILTER.listeners.delete(onFilter)
+        directoryPatch.wrappers.delete(real)
+      }
+      directoryPatch.cleanup.push(cleanup)
+      const proxy = new Proxy(real, {
+        get(target, prop) {
+          if (prop === 'store') return viewStore
+          if (prop === 'load') {
+            return async () => {
+              await target.load()
+              return viewStore.getSnapshot()
+            }
+          }
+          if (prop === 'select') return selection => target.select(selection)
+          const value = Reflect.get(target, prop, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      directoryPatch.wrappers.set(real, proxy)
+      return proxy
+    }
+
+    function patchDirectoryFor(service) {
+      if (!service || typeof service.directoryFor !== 'function') return
+      const targets = [service]
+      const raw = service[Symbol.for('cordis.original')]
+      if (raw && raw !== service) targets.push(raw)
+      for (const target of targets) {
+        if (directoryPatch.targets.has(target)) continue
+        const original = target.directoryFor
+        const wrapped = function directoryFor(sessionId) {
+          return wrapDirectory(original.call(target, sessionId), sessionId)
+        }
+        try {
+          target.directoryFor = wrapped
+          directoryPatch.targets.add(target)
+          directoryPatch.originalFor.set(target, original)
+          directoryPatch.cleanup.push(() => {
+            if (target.directoryFor === wrapped) target.directoryFor = original
+          })
+        } catch { /* another patch owns this target */ }
+      }
+    }
+
+    function disposeDirectoryPatch() {
+      for (const cleanup of directoryPatch.cleanup.splice(0)) {
+        try { cleanup() } catch { /* ignore */ }
+      }
+      directoryPatch.targets.clear()
+      directoryPatch.wrappers.clear()
     }
 
     const MENU_CSS = `
@@ -423,6 +691,8 @@ window.__ModuleLoader__.load({
       .mf-textarea { min-height: 60px; resize: vertical; }
       .mf-select { width: auto; max-width: 100%; min-width: 160px; }
       .mf-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .mf-efforts { flex: 1 1 100%; display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; padding-left: 33px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .mf-effort-option { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; }
       .mf-grow { flex: 1 1 180px; min-width: 0; }
       .mf-activity { border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
       .mf-activity-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; }
@@ -473,7 +743,7 @@ window.__ModuleLoader__.load({
       const loadPreview = useCallback(async () => {
         if (!sessionId) return
         try {
-          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}`)
+          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}${modelId ? `&model=${encodeURIComponent(modelId)}` : ''}`)
           if (alive.current) setPreview(next)
         } catch { /* the quota pane remains usable when prediction is unavailable */ }
       }, [sessionId, modelId])
@@ -513,10 +783,18 @@ window.__ModuleLoader__.load({
       const [preview, setPreview] = useState(null)
       const [previewLoading, setPreviewLoading] = useState(true)
       const [previewError, setPreviewError] = useState('')
-      const [effortBusy, setEffortBusy] = useState(false)
-      const [effortError, setEffortError] = useState('')
+      const [modeBusy, setModeBusy] = useState(false)
+      const [modeError, setModeError] = useState('')
       const alive = useRef(true)
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+      let selection = null
+      try {
+        if (typeof props.useProjection === 'function') {
+          const projected = props.useProjection('modelSelection')
+          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
+        }
+      } catch { selection = null }
+      const selectedModel = selection && typeof selection.model === 'string' ? selection.model : ''
 
       const load = useCallback(async () => {
         setLoading(true)
@@ -542,7 +820,7 @@ window.__ModuleLoader__.load({
         }
         setPreviewLoading(true)
         try {
-          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}`)
+          const next = await api(`/preview?sessionId=${encodeURIComponent(sessionId)}${selectedModel ? `&model=${encodeURIComponent(selectedModel)}` : ''}`)
           if (alive.current) {
             setPreview(next)
             setPreviewError('')
@@ -552,7 +830,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (alive.current) setPreviewLoading(false)
         }
-      }, [sessionId])
+      }, [sessionId, selectedModel])
 
       useEffect(() => {
         alive.current = true
@@ -561,37 +839,73 @@ window.__ModuleLoader__.load({
         return () => { alive.current = false }
       }, [load, loadPreview])
 
-      let selection = null
-      try {
-        if (typeof props.useProjection === 'function') {
-          const projected = props.useProjection('modelSelection')
-          selection = projected ? (projected.next ?? projected.lastUsed ?? null) : null
-        }
-      } catch { selection = null }
-
       const predicted = previewNextOf(preview, selection)
       const predictedSummary = predicted ? effortSummary(predicted.reasoning, predicted.selectedEffort) : ''
-      const applyEffort = async (provider, model, effort) => {
-        if (!sessionId || effortBusy) return
-        setEffortBusy(true)
-        setEffortError('')
+      const info = currentModelInfo(selection, snapshot && snapshot.state, snapshot && snapshot.inventory)
+      const realGroups = snapshot && snapshot.inventory && Array.isArray(snapshot.inventory.groups)
+        ? snapshot.inventory.groups.filter(group => group && group.id !== 'model-fuse') : []
+      const aggregateRows = snapshot && snapshot.state && Array.isArray(snapshot.state.aggregates)
+        ? snapshot.state.aggregates : []
+
+      const selectMode = async target => {
+        if (!sessionId || modeBusy || !target) return
+        if (selection && selection.provider === target.provider && selection.model === target.model) return
+        setModeBusy(true)
+        setModeError('')
         try {
-          const next = await api('/effort', {
-            method: 'POST',
-            body: JSON.stringify({ sessionId, provider, model, effort }),
-          })
-          if (alive.current) {
-            setPreview({ sessionId: next.sessionId, now: next.now, aggregates: next.aggregates })
-            setPreviewError('')
-          }
-        } catch (saveError) {
-          if (alive.current) setEffortError(saveError && saveError.message ? saveError.message : '保存思考强度失败')
+          const result = services.switchModel
+            ? await services.switchModel(sessionId, target)
+            : { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
+          if (!result || result.ok === false) throw new Error((result && result.error) || '切换模型失败，请重试')
+          await loadPreview()
+        } catch (switchError) {
+          if (alive.current) setModeError(switchError && switchError.message ? switchError.message : '切换模型失败，请重试')
         } finally {
-          if (alive.current) setEffortBusy(false)
+          if (alive.current) setModeBusy(false)
         }
       }
 
-      const info = currentModelInfo(selection, snapshot && snapshot.state, snapshot && snapshot.inventory)
+      const realFallback = () => {
+        if (selection && selection.provider !== 'model-fuse' && directoryHasModel({ groups: realGroups }, selection)) {
+          return { provider: selection.provider, model: selection.model }
+        }
+        const pseudoState = { groups: realGroups }
+        return recalledRealSelection(sessionId, pseudoState) || fallbackRealSelection(sessionId, pseudoState)
+      }
+
+      const renderModeControls = () => {
+        if (!sessionId) return h('div', { className: 'mfq-muted' }, '会话建立后可切换模型显示模式。')
+        if (!snapshot) return h('div', { className: 'mfq-muted' }, '正在读取聚合定义…')
+        const activeAggregateId = info && info.aggregate ? info.aggregate.id : null
+        const realTarget = realFallback()
+        return h('div', { className: 'mfq-mode' },
+          h('div', { className: 'mfq-mode-row', role: 'radiogroup', 'aria-label': '模型显示模式' },
+            h('button', {
+              type: 'button',
+              role: 'radio',
+              'aria-checked': !activeAggregateId,
+              className: `mfq-effort-btn${!activeAggregateId ? ' is-active' : ''}`,
+              disabled: modeBusy || !realTarget,
+              title: realTarget ? '只显示未隐藏的真实模型' : '没有可切换的真实模型',
+              onClick: () => { void selectMode(realTarget) },
+            }, '无（仅真实模型）'),
+            aggregateRows.map(row => {
+              const target = Array.isArray(row.members) && row.members[0]
+                ? { provider: 'model-fuse', model: row.members[0].fakeId } : null
+              return h('button', {
+                key: row.id,
+                type: 'button',
+                role: 'radio',
+                'aria-checked': activeAggregateId === row.id,
+                className: `mfq-effort-btn${activeAggregateId === row.id ? ' is-active' : ''}`,
+                disabled: modeBusy || !target || row.enabled === false,
+                title: row.enabled === false ? '该聚合已停用' : `只显示「${row.name}」的成员模型`,
+                onClick: () => { void selectMode(target) },
+              }, row.name)
+            })),
+          modeError ? h('div', { className: 'mfq-error', role: 'alert' }, modeError) : null,
+          h('div', { className: 'mfq-note' }, '模式只影响本会话的模型选择器（输入框选择器与 /model）。「无」只显示未隐藏的真实模型；选择聚合时只显示该聚合的成员模型，隐藏规则不作用于聚合内成员。'))
+      }
       const ds = snapshot ? snapshot.deepseek : null
       const ofm = snapshot ? snapshot.ofm : null
       const wb = snapshot ? snapshot.workbuddy : null
@@ -660,46 +974,38 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'mfq-rows' }, rows)
       }
 
-      const renderEffortControls = () => {
-        if (!sessionId) return h('div', { className: 'mfq-muted' }, '会话建立后可设置本会话的思考强度。')
-        if (!preview) {
-          return h('div', { className: 'mfq-muted' }, previewLoading ? '正在读取预计成员…' : (previewError || '暂未读取到预计成员。'))
-        }
+      const renderFixedEffort = () => {
         if (!selection || selection.provider !== 'model-fuse') {
-          return h('div', { className: 'mfq-muted' }, '当前对话未选择聚合模型。')
+          return h('div', { className: 'mfq-note' }, '当前为真实模型。思考强度由原生模型选择器的思考强度项控制。')
         }
-        const row = Array.isArray(preview.aggregates) ? preview.aggregates.find(item => item && item.id === selection.model) : null
-        if (!row) return h('div', { className: 'mfq-muted' }, '当前聚合不可用或已停用。')
-        const next = row.next
-        if (!next) return h('div', { className: 'mfq-muted' }, '当前聚合暂无可用成员。')
-        if (!next.reasoning || !Array.isArray(next.reasoning.efforts) || next.reasoning.efforts.length === 0) {
-          return h('div', { className: 'mfq-note' }, `预计成员「${next.name}」没有可配置的思考强度，将使用模型默认行为。`)
+        const aggregate = info && info.aggregate
+        const member = aggregate && Array.isArray(aggregate.members)
+          ? aggregate.members.find(item => item && item.fakeId === selection.model)
+          : null
+        const row = Array.isArray(preview && preview.aggregates)
+          ? preview.aggregates.find(item => item && item.id === (aggregate && aggregate.id)) : null
+        const next = row && row.next
+        const memberEfforts = member && Array.isArray(member.efforts) ? member.efforts : []
+        const nextEfforts = next && Array.isArray(next.efforts)
+          ? next.efforts
+          : (next && next.reasoning && Array.isArray(next.reasoning.efforts) ? next.reasoning.efforts.map(item => item.id) : [])
+        if (!aggregate) return h('div', { className: 'mfq-muted' }, '当前聚合不可用或已停用。')
+        const predictedText = next ? `${next.name} · ${next.providerName}` : '暂无可用成员'
+        const labelEfforts = (values, reasoning) => {
+          const labels = (Array.isArray(values) ? values : []).map(id => effortName(reasoning, id) || id)
+          return labels.length > 0 ? labels.join(' / ') : '模型默认'
         }
-        const effective = next.selectedEffort || next.reasoning.defaultEffort || null
-        return h('div', { className: 'mfq-effort' },
-          h('div', { className: 'mfq-account-name' }, `预计成员：${next.name} · ${next.providerName}`),
-          h('div', { className: 'mfq-effort-buttons', role: 'radiogroup', 'aria-label': '思考强度' },
-            next.reasoning.efforts.map(item => h('button', {
-              key: item.id,
-              type: 'button',
-              role: 'radio',
-              'aria-checked': effective === item.id,
-              className: `mfq-effort-btn${effective === item.id ? ' is-active' : ''}`,
-              disabled: effortBusy,
-              title: item.description || '',
-              onClick: () => { void applyEffort(next.provider, next.model, item.id) },
-            }, item.name)),
-            next.selectedEffort
-              ? h('button', {
-                key: 'default',
-                type: 'button',
-                className: 'mfq-effort-btn',
-                disabled: effortBusy,
-                onClick: () => { void applyEffort(next.provider, next.model, null) },
-              }, '恢复模型默认')
-              : null),
-          effortError ? h('div', { className: 'mfq-error', role: 'alert' }, effortError) : null,
-          h('div', { className: 'mfq-note' }, '只修改当前会话中这一个成员；切换到其他成员或自动续写到其他成员时，各成员分别使用自己的设置。'))
+        return h('div', { className: 'mfq-rows' },
+          h('div', { className: 'mfq-row' },
+            h('span', { className: 'mfq-row-label' }, '所选假模型首试成员'),
+            h('span', { className: 'mfq-row-value' }, member ? `${member.model} · 可调 ${labelEfforts(memberEfforts, next && next.reasoning)}` : '正在读取…')),
+          h('div', { className: 'mfq-row' },
+            h('span', { className: 'mfq-row-label' }, '预计下一次请求成员'),
+            h('span', { className: 'mfq-row-value' }, predictedText)),
+          h('div', { className: 'mfq-row' },
+            h('span', { className: 'mfq-row-label' }, '预计成员可选思考强度'),
+            h('span', { className: 'mfq-row-value' }, next ? labelEfforts(nextEfforts, next.reasoning) : '—')),
+          h('div', { className: 'mfq-note' }, '每个假模型的可选思考强度在聚合编辑时按真实成员配置。在原生模型选择器选择哪个聚合模型，只决定本次请求首试哪个真实成员；失败后按原有冷却、限流、风控、额度与上下文规则回退。回退成员支持所选强度时沿用，不支持时使用该成员自身默认强度。'))
       }
 
       return h('div', { className: 'mfq-pane', role: 'group', 'aria-label': '模型与剩余额度' },
@@ -717,6 +1023,11 @@ window.__ModuleLoader__.load({
           }, loading || previewLoading ? '读取中…' : '刷新')),
         error ? h('div', { className: 'mfq-error', role: 'alert' }, error) : null,
         previewError ? h('div', { className: 'mfq-error', role: 'alert' }, previewError) : null,
+        h('div', { className: 'mfq-section' },
+          h('div', { className: 'mfq-section-head' },
+            h('span', { className: 'mfq-section-title' }, '本会话模型显示模式'),
+            h('span', { className: 'mfq-badge' }, '会话级')),
+          renderModeControls()),
         h('div', { className: 'mfq-section mfq-current' },
           h('div', { className: 'mfq-kicker' }, '当前会话模型'),
           info
@@ -724,19 +1035,17 @@ window.__ModuleLoader__.load({
               h('div', { className: 'mfq-current-name' }, info.modelName),
               h('div', { className: 'mfq-current-meta' }, info.providerName),
               info.actual
-                ? h('div', { className: 'mfq-current-actual' }, `实际成员：${info.actual.modelName} · ${info.actual.providerName}`)
+                ? h('div', { className: 'mfq-current-actual' }, `实际使用：${info.actual.modelName} · ${info.actual.providerName}`)
                 : null,
               predicted
                 ? h('div', { className: 'mfq-current-actual' }, `预计下一成员：${predicted.name} · ${predicted.providerName}${predictedSummary ? ` · ${predictedSummary}` : ''}`)
                 : null)
             : h('div', { className: 'mfq-muted' }, '暂未读取到当前会话模型。')),
-        sessionId && selection && selection.provider === 'model-fuse'
-          ? h('div', { className: 'mfq-section' },
-            h('div', { className: 'mfq-section-head' },
-              h('span', { className: 'mfq-section-title' }, '本会话思考强度'),
-              h('span', { className: 'mfq-badge' }, '逐成员')),
-            renderEffortControls())
-          : null,
+        h('div', { className: 'mfq-section' },
+          h('div', { className: 'mfq-section-head' },
+            h('span', { className: 'mfq-section-title' }, '思考强度'),
+            h('span', { className: 'mfq-badge' }, '聚合定义固定')),
+          renderFixedEffort()),
         h('div', { className: 'mfq-section' },
           h('div', { className: 'mfq-section-head' },
             h('span', { className: 'mfq-section-title' }, 'DeepSeek 账号'),
@@ -780,10 +1089,12 @@ window.__ModuleLoader__.load({
     function modelCapability(selection, state, inventory) {
       if (!selection || !selection.model || !state || !inventory) return { known: false }
       if (state.providerId && selection.provider === state.providerId) {
+        const aggregateId = aggregateIdOfFake(selection.model)
         const row = Array.isArray(inventory.aggregates)
-          ? inventory.aggregates.find(item => item && item.id === selection.model)
-          : null
-        if (!row) return { known: false }
+          ? inventory.aggregates.find(item => item && item.id === aggregateId) : null
+        if (!row || !Array.isArray(row.members) || !row.members.some(member => member && member.fakeId === selection.model)) {
+          return { known: false }
+        }
         return {
           known: true,
           aggregate: true,
@@ -841,19 +1152,6 @@ window.__ModuleLoader__.load({
           })
         }
       }
-      const aggregates = Array.isArray(inventory.aggregates) ? inventory.aggregates : []
-      for (const row of aggregates) {
-        if (!row || row.available !== true || row.vision !== true || !row.id || !state.providerId) continue
-        if (selection && selection.provider === state.providerId && selection.model === row.id) continue
-        candidates.push({
-          key: keyOf(state.providerId, row.id),
-          provider: state.providerId, model: row.id,
-          name: row.name || row.id,
-          providerName: (state.config && state.config.providerName) || PROVIDER_FALLBACK_NAME,
-          aggregate: true,
-          contextWindow: typeof row.contextWindow === 'number' ? row.contextWindow : 0,
-        })
-      }
       if (!selection || !selection.provider) return candidates
       const same = candidates
         .filter(item => item.provider === selection.provider)
@@ -865,13 +1163,23 @@ window.__ModuleLoader__.load({
     function selectionLabel(selection, state, inventory) {
       if (!selection || !selection.model) return ''
       if (state && selection.provider === state.providerId) {
-        const rows = [
-          ...(state.aggregates && Array.isArray(state.aggregates) ? state.aggregates : []),
-          ...(inventory && inventory.aggregates && Array.isArray(inventory.aggregates) ? inventory.aggregates : []),
-        ]
-        const row = rows.find(item => item && item.id === selection.model)
+        const aggregateId = aggregateIdOfFake(selection.model)
+        const stateRow = Array.isArray(state.aggregates)
+          ? state.aggregates.find(item => item && item.id === aggregateId) : null
+        const invRow = inventory && Array.isArray(inventory.aggregates)
+          ? inventory.aggregates.find(item => item && item.id === aggregateId) : null
         const providerName = (state.config && state.config.providerName) || PROVIDER_FALLBACK_NAME
-        return `${providerName} · ${row ? (row.name || row.id) : selection.model}`
+        const aggregateName = (stateRow && stateRow.name) || (invRow && invRow.name) || aggregateId
+        const member = [
+          ...((invRow && Array.isArray(invRow.members)) ? invRow.members : []),
+          ...((stateRow && Array.isArray(stateRow.members)) ? stateRow.members : []),
+        ].find(item => item && item.fakeId === selection.model) || null
+        if (!member) return `${providerName} · ${aggregateName}`
+        const group = inventory && Array.isArray(inventory.groups)
+          ? inventory.groups.find(item => item && item.id === member.provider) : null
+        const model = group && Array.isArray(group.models)
+          ? group.models.find(item => item && item.id === member.model) : null
+        return `${providerName} · ${aggregateName} / ${model ? (model.name || model.id) : member.model}`
       }
       const group = inventory && Array.isArray(inventory.groups)
         ? inventory.groups.find(item => item && item.id === selection.provider)
@@ -1047,6 +1355,7 @@ window.__ModuleLoader__.load({
       const refresh = useCallback(async (showErrors) => {
         try {
           const next = await api('/state', { method: 'GET', headers: {} })
+          updateDirectoryFilterState(next)
           setState(next)
           setClock(Date.now())
           if (showErrors) setError('')
@@ -1056,6 +1365,7 @@ window.__ModuleLoader__.load({
       const loadAll = useCallback(async () => {
         try {
           const [s, inv] = await Promise.all([api('/state', { method: 'GET', headers: {} }), api('/inventory', { method: 'GET', headers: {} })])
+          updateDirectoryFilterState(s)
           setState(s); setInventory(inv); setClock(Date.now()); setError('')
         } catch (e) { setError(e.message) }
       }, [])
@@ -1079,7 +1389,7 @@ window.__ModuleLoader__.load({
         setBusy(true); setError(''); setNotice('')
         try {
           const result = await api(path, { method: 'POST', body: JSON.stringify(body || {}) })
-          if (result.aggregates) setState(result)
+          if (result.aggregates) { updateDirectoryFilterState(result); setState(result) }
           else await refresh(true)
           setClock(Date.now())
           if (okMessage) setNotice(okMessage)
@@ -1096,7 +1406,7 @@ window.__ModuleLoader__.load({
       }, [inventory])
 
       const startCreate = () => { setConfirmDelete(null); setAdding(''); setNotice(''); setError(''); setEditing({ id: null, name: '', description: '', members: [] }); setTab('aggregates') }
-      const startEdit = pool => { setConfirmDelete(null); setAdding(''); setNotice(''); setError(''); setEditing({ id: pool.id, name: pool.name, description: pool.description || '', members: pool.members.map(m => ({ provider: m.provider, model: m.model })) }) }
+      const startEdit = pool => { setConfirmDelete(null); setAdding(''); setNotice(''); setError(''); setEditing({ id: pool.id, name: pool.name, description: pool.description || '', members: pool.members.map(m => ({ provider: m.provider, model: m.model, efforts: Array.isArray(m.efforts) ? m.efforts.slice() : (typeof m.effort === 'string' && m.effort ? [m.effort] : []) })) }) }
 
       const saveAggregate = async () => {
         if (!editing || busy) return
@@ -1154,7 +1464,7 @@ window.__ModuleLoader__.load({
           setEditing(prev => {
             if (!prev) return prev
             if (prev.members.some(m => m.provider === provider && m.model === model)) return prev
-            return { ...prev, members: [...prev.members, { provider, model }] }
+            return { ...prev, members: [...prev.members, { provider, model, efforts: [] }] }
           })
           setAdding('')
         }
@@ -1166,6 +1476,22 @@ window.__ModuleLoader__.load({
           return { ...prev, members }
         })
         const remove = index => setEditing(prev => prev ? { ...prev, members: prev.members.filter((_, i) => i !== index) } : prev)
+        const effortOptionsOf = m => {
+          const group = inventory && inventory.groups ? inventory.groups.find(g => g.id === m.provider) : null
+          const info = group && Array.isArray(group.models) ? group.models.find(model => model.id === m.model) : null
+          const efforts = info && info.reasoning && Array.isArray(info.reasoning.efforts) ? info.reasoning.efforts : []
+          return efforts.filter(effort => effort && typeof effort.id === 'string')
+        }
+        const toggleMemberEffort = (index, effortId, checked) => setEditing(prev => {
+          if (!prev) return prev
+          const members = prev.members.map((member, i) => {
+            if (i !== index) return member
+            const current = Array.isArray(member.efforts) ? member.efforts : []
+            const efforts = checked ? [...current.filter(id => id !== effortId), effortId] : current.filter(id => id !== effortId)
+            return { ...member, efforts }
+          })
+          return { ...prev, members }
+        })
         return h('section', { className: 'mf-card', 'aria-label': editing.id ? '编辑聚合模型' : '新建聚合模型' },
           h('div', { className: 'mf-card-head' },
             h('h3', { className: 'mf-card-title' }, editing.id ? `编辑「${editing.name}」` : '新建聚合模型'),
@@ -1180,23 +1506,32 @@ window.__ModuleLoader__.load({
               : h('div', { className: 'mf-list', role: 'list', 'aria-label': '聚合成员顺序' }, editing.members.map((m, index) => {
                   const label = memberLabel(inventory, m.provider, m.model)
                   const hidden = hiddenSet.has(keyOf(m.provider, m.model))
+                  const effortOptions = effortOptionsOf(m)
+                  const selectedEfforts = Array.isArray(m.efforts) ? m.efforts : []
                   return h('div', { className: 'mf-row', role: 'listitem', key: keyOf(m.provider, m.model) },
                     h('span', { className: 'mf-order', 'aria-label': `第 ${index + 1} 个` }, index + 1),
                     h('div', { className: 'mf-row-main' },
                       h('span', { className: 'mf-model-name' }, label.modelName || m.model),
                       h('span', { className: 'mf-kv' }, h('span', null, label.providerName), label.modelName && label.modelName !== m.model ? h('span', { className: 'mf-mono' }, m.model) : null)),
-                    hidden ? h(Badge, { tone: 'neutral' }, '已隐藏 · 仍可使用') : null,
+                    hidden ? h(Badge, { tone: 'neutral' }, '已隐藏 · 无模式不显示') : null,
                     h('div', { className: 'mf-row-actions' },
                       h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `上移 ${m.model}`, title: '上移（更优先）', disabled: busy || index === 0, onClick: () => move(index, -1) }, '↑'),
                       h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `下移 ${m.model}`, title: '下移（降优先级）', disabled: busy || index === editing.members.length - 1, onClick: () => move(index, 1) }, '↓'),
-                      h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `移除 ${m.model}`, title: '移除', disabled: busy, onClick: () => remove(index) }, '×')))
-                })),
+                      h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `移除 ${m.model}`, title: '移除', disabled: busy, onClick: () => remove(index) }, '×')),
+                    h('div', { className: 'mf-efforts', role: 'group', 'aria-label': `${m.model} 的思考强度选项` },
+                      h('span', null, '可选思考强度'),
+                      effortOptions.length > 0
+                        ? effortOptions.map(effort => h('label', { key: effort.id, className: 'mf-effort-option' },
+                          h('input', { type: 'checkbox', className: 'mf-check', checked: selectedEfforts.includes(effort.id), disabled: busy, onChange: e => toggleMemberEffort(index, effort.id, e.target.checked) }),
+                          h('span', null, effort.name || effort.id)))
+                        : h('span', null, '该模型未声明可调强度（使用模型默认）')),
+                )})),
             h('div', { className: 'mf-inline' },
               h('select', { className: 'mf-select mf-grow', 'aria-label': '选择要加入聚合的模型', value: adding, disabled: busy || !inventory, onChange: e => { setAdding(e.target.value); addMember(e.target.value) } },
                 h('option', { value: '' }, inventory ? '添加模型…' : '正在读取模型清单…'),
                 inventory ? inventory.groups.map(group => h('optgroup', { key: group.id, label: group.name },
                   group.models.filter(m => !(editing.members.some(x => x.provider === group.id && x.model === m.id))).map(m => h('option', { key: m.id, value: `${group.id}|${m.id}` }, m.name === m.id ? m.id : `${m.name}（${m.id}）`)))) : null)),
-            h('p', { className: 'mf-note' }, '同一会话优先继续使用上次健康的成员（复用提示缓存、保持续写一致）；新会话优先分散到当前较少会话使用的可用成员，配置顺序用于并列时取舍。成员出现额度耗尽、限流、风控停用、凭据缺失、超时、本机依赖缺失或临时服务故障时自动冷却并切换；上下文超出某成员窗口时改选能容纳的更大成员，所有成员都放不下时交回 DSH 压缩上下文；普通参数错误不会换模型。已隐藏的模型也可以在聚合里使用。'),
+            h('p', { className: 'mf-note' }, '每个成员在聚合内对应一个假模型；在原生模型选择器选哪个假模型，只决定本次请求首试哪个真实成员。失败后按原有冷却、限流、风控、额度与上下文规则回退。每个成员可勾选多个支持的思考强度，假模型只提供这些选项；回退到不支持所选强度的成员时，使用该成员自身默认。未勾选任何强度时使用模型默认。隐藏只影响「无」模式的选择器，聚合始终显示全部成员。'),
             h('div', { className: 'mf-toolbar' },
               h('button', { type: 'button', className: 'mf-btn mf-btn-primary', disabled: busy || !editing.name.trim() || editing.members.length === 0, onClick: () => void saveAggregate() }, busy ? '保存中…' : editing.id ? '保存修改' : '创建聚合模型'),
               h('button', { type: 'button', className: 'mf-btn', disabled: busy, onClick: () => { setEditing(null); setAdding(''); setError('') } }, '取消'))))
@@ -1232,7 +1567,7 @@ window.__ModuleLoader__.load({
                 ? '当前为顺序优先模式：新会话沿用当前可用成员，同一会话仍优先粘住上次健康的成员。'
                 : '当前为会话均衡模式：同一会话粘住上次健康的成员；新会话优先分散到最近较少会话使用的可用成员，避免所有会话同时撞上同一账号的风控、限流或额度。'),
               h('div', { className: 'mf-kv' },
-                h('span', null, '模型标识：', h('span', { className: 'mf-mono' }, `${state.providerId}/${pool.id}`)),
+                h('span', null, '假模型标识：', h('span', { className: 'mf-mono' }, pool.members.map(m => m.fakeId || `${pool.id}`).join(' / '))),
                 active ? h('span', null, '最近使用：', h('span', { className: 'mf-mono' }, `${active.provider} / ${active.model}`)) : null,
                 !active && next ? h('span', null, '下一位：', h('span', { className: 'mf-mono' }, `${next.provider} / ${next.model}`)) : null),
               h('div', { className: 'mf-list', role: 'list', 'aria-label': `${pool.name} 的成员顺序` }, pool.members.map((m, index) => {
@@ -1243,10 +1578,11 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'mf-row-main' },
                     h('span', { className: 'mf-model-name' }, label.modelName || m.model),
                     h('span', { className: 'mf-kv' }, h('span', null, label.providerName), label.modelName && label.modelName !== m.model ? h('span', { className: 'mf-mono' }, m.model) : null),
+                    h('span', { className: 'mf-kv mf-small' }, '假模型：', h('span', { className: 'mf-mono' }, m.fakeId || '—'), ' · 思考强度：', h('span', null, Array.isArray(m.efforts) && m.efforts.length > 0 ? m.efforts.join(' / ') : '模型默认')),
                     m.quota && (m.quota.until === null || m.quota.until > nowMs) ? h('span', { className: 'mf-small mf-muted', title: m.quota.message }, `${m.quota.code}${m.quota.status ? ` · HTTP ${m.quota.status}` : ''}：${m.quota.message}`) : null),
                   h('div', { className: 'mf-row-actions' },
                     m.pinnedSessions > 0 ? h(Badge, { tone: 'neutral' }, `${m.pinnedSessions} 个会话`) : null,
-                    m.hidden ? h(Badge, { tone: 'neutral' }, '选择器中已隐藏') : null,
+                    m.hidden ? h(Badge, { tone: 'neutral' }, '已隐藏 · 无模式不显示') : null,
                     h(Badge, { tone: status.tone }, status.text),
                     (!m.available || (m.quota && (m.quota.until === null || m.quota.until > nowMs))) ? h('button', { type: 'button', className: 'mf-btn', disabled: busy, title: '立即恢复此成员（清除成员或整个来源的冷却）并设为当前使用', onClick: () => void act('/reset', { provider: m.provider, model: m.model }, `已恢复 ${m.model}，并设为使用当前成员。`) }, '恢复此成员') : null))
               })))
@@ -1332,7 +1668,7 @@ window.__ModuleLoader__.load({
         normalizeOfmAccounts, normalizeWorkBuddy, currentModelInfo, loadQuotaSnapshot, loadDeepSeek,
         windowLabel, quotaStatusMessage, providerTitle, walletText,
         modelCapability, memberIsHeld, imageSwitchCandidates, selectionLabel,
-        effortName, effortSummary, previewNextOf,
+        effortName, effortSummary, previewNextOf, directoryView, updateDirectoryFilterState,
       },
       apply(ctx) {
         const services = { remote: null, version: '', modelDirectories: null }
@@ -1354,13 +1690,19 @@ window.__ModuleLoader__.load({
         try {
           const directories = typeof ctx.get === 'function' ? ctx.get('modelDirectories') : ctx.modelDirectories
           if (directories) services.modelDirectories = directories
+          patchDirectoryFor(services.modelDirectories)
         } catch {}
         try {
           if (!services.modelDirectories && typeof ctx.inject === 'function') {
             ctx.inject(['modelDirectories'], scope => {
               services.modelDirectories = scope && scope.modelDirectories ? scope.modelDirectories : null
+              patchDirectoryFor(services.modelDirectories)
             })
           }
+        } catch {}
+        try {
+          void loadPluginSnapshot().catch(() => {})
+          if (typeof ctx.effect === 'function') ctx.effect(() => () => disposeDirectoryPatch(), 'model-fuse: session model picker')
         } catch {}
         try {
           if (typeof ctx.effect === 'function') ctx.effect(() => installMenuStyles(), 'model-fuse: quota menu styles')
@@ -1391,8 +1733,29 @@ window.__ModuleLoader__.load({
               const scope = sessions && typeof sessions.scope === 'function' ? sessions.scope(sessionId) : null
               if (!scope) return null
               return typeof scope.get === 'function' ? scope.get('conversation') : scope.conversation
-            } catch { return null }
+              } catch { return null }
+            }
+          const switchModel = async (sessionId, target) => {
+            try {
+              const directories = services.modelDirectories
+              if (directories && typeof directories.directoryFor === 'function') {
+                const directory = directories.directoryFor(sessionId)
+                const result = await directory.select({ provider: target.provider, model: target.model })
+                if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
+                return { ok: true }
+              }
+              const remote = services.remote
+              if (remote && remote.session && typeof remote.session.selectModel === 'function') {
+                const result = await remote.session.selectModel({ sessionId, provider: target.provider, model: target.model })
+                if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
+                return { ok: true }
+              }
+              return { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
+            } catch (error) {
+              return { ok: false, error: error && error.message ? error.message : '切换模型失败，请重试' }
+            }
           }
+          services.switchModel = switchModel
           const injectDock = sessionId => ({
             imagesInDraft(ids) {
               if (!Array.isArray(ids) || ids.length === 0) return []
@@ -1420,24 +1783,7 @@ window.__ModuleLoader__.load({
               } catch { /* the host adapter remains the hard guard */ }
             },
             async switchSessionModel(target) {
-              try {
-                const directories = services.modelDirectories
-                if (directories && typeof directories.directoryFor === 'function') {
-                  const directory = directories.directoryFor(sessionId)
-                  const result = await directory.select({ provider: target.provider, model: target.model })
-                  if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
-                  return { ok: true }
-                }
-                const remote = services.remote
-                if (remote && remote.session && typeof remote.session.selectModel === 'function') {
-                  const result = await remote.session.selectModel({ sessionId, provider: target.provider, model: target.model })
-                  if (result && result.ok === false) return { ok: false, error: (result.error && result.error.message) || '切换模型失败，请重试' }
-                  return { ok: true }
-                }
-                return { ok: false, error: '模型切换服务不可用，请用模型选择器手动切换' }
-              } catch (error) {
-                return { ok: false, error: error && error.message ? error.message : '切换模型失败，请重试' }
-              }
+              return switchModel(sessionId, target)
             },
           })
           ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
