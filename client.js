@@ -1018,7 +1018,7 @@ window.__ModuleLoader__.load({
 
     function aggregateMenuOptions(state) {
       return [
-        { value: '', label: '无聚合' },
+        { value: '', label: '非聚合' },
         ...enabledAggregatesOf(state).map(row => ({ value: row.id, label: row.name || row.id })),
       ]
     }
@@ -1135,7 +1135,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const label = current ? (current.name || current.id) : '无聚合'
+      const label = current ? (current.name || current.id) : '非聚合'
       const trigger = h('button', {
         type: 'button',
         className: 'mfagg-chip',
@@ -1392,7 +1392,7 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'mf-row-main' },
                       h('span', { className: 'mf-model-name' }, label.modelName || m.model),
                       h('span', { className: 'mf-kv' }, h('span', null, label.providerName), label.modelName && label.modelName !== m.model ? h('span', { className: 'mf-mono' }, m.model) : null)),
-                    hidden ? h(Badge, { tone: 'neutral' }, '已隐藏 · 无模式不显示') : null,
+                    hidden ? h(Badge, { tone: 'neutral' }, '非聚合时隐藏') : null,
                     h('div', { className: 'mf-row-actions' },
                       h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `上移 ${m.model}`, title: '上移（更优先）', disabled: busy || index === 0, onClick: () => move(index, -1) }, '↑'),
                       h('button', { type: 'button', className: 'mf-btn mf-btn-icon', 'aria-label': `下移 ${m.model}`, title: '下移（降优先级）', disabled: busy || index === editing.members.length - 1, onClick: () => move(index, 1) }, '↓'),
@@ -1461,7 +1461,7 @@ window.__ModuleLoader__.load({
                     m.quota && (m.quota.until === null || m.quota.until > nowMs) ? h('span', { className: 'mf-small mf-muted', title: m.quota.message }, `${m.quota.code}${m.quota.status ? ` · HTTP ${m.quota.status}` : ''}：${m.quota.message}`) : null),
                   h('div', { className: 'mf-row-actions' },
                     m.pinnedSessions > 0 ? h(Badge, { tone: 'neutral' }, `${m.pinnedSessions} 个会话`) : null,
-                    m.hidden ? h(Badge, { tone: 'neutral' }, '已隐藏 · 无模式不显示') : null,
+                    m.hidden ? h(Badge, { tone: 'neutral' }, '非聚合时隐藏') : null,
                     h(Badge, { tone: status.tone }, status.text),
                     (!m.available || (m.quota && (m.quota.until === null || m.quota.until > nowMs))) ? h('button', { type: 'button', className: 'mf-btn', disabled: busy, title: '立即恢复此成员（清除成员或整个来源的冷却）并设为当前使用', onClick: () => void act('/reset', { provider: m.provider, model: m.model }, `已恢复 ${m.model}，并设为使用当前成员。`) }, '恢复此成员') : null))
               })))
@@ -1483,7 +1483,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'mf-card-head' },
               h('h3', { className: 'mf-card-title' }, '模型选择器里显示哪些模型'),
               h(Badge, { tone: visibleHiddenCount > 0 ? 'info' : 'neutral' }, `已隐藏 ${visibleHiddenCount} 个`)),
-            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从“无聚合”模式的聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
+            h('p', { className: 'mf-note' }, '取消勾选“显示”即可把这个模型从“非聚合”模式的聊天模型选择器中隐藏。这里只精简选择器：不删除插件、不卸载来源、不改第三方配置；隐藏的模型仍能在聚合里使用，也能被已有的会话或明确指定模型名的 API 调用。'),
             h('div', { className: 'mf-inline' },
               h('input', { className: 'mf-input mf-grow', type: 'search', 'aria-label': '搜索模型或来源', placeholder: '搜索模型名或来源…', value: query, onChange: e => setQuery(e.target.value) }),
               h('select', { className: 'mf-select', 'aria-label': '按来源筛选', value: providerFilter, onChange: e => setProviderFilter(e.target.value) },
@@ -1519,7 +1519,7 @@ window.__ModuleLoader__.load({
                       visible ? null : h(Badge, { tone: 'neutral' }, '已隐藏')))
                 })))
             }),
-          h('p', { className: 'mf-note' }, '说明：隐藏只影响“无聚合”模式；聊天输入框底部工具栏的聚合选择器独立决定本次会话使用哪个聚合，聚合成员不受隐藏影响。'),
+          h('p', { className: 'mf-note' }, '说明：隐藏只影响“非聚合”模式；聊天输入框底部工具栏的聚合选择器独立决定本次会话使用哪个聚合，聚合成员不受隐藏影响。'),
           state.hidden.length > visibleHiddenCount ? h('p', { className: 'mf-note' }, `另有 ${state.hidden.length - visibleHiddenCount} 条隐藏记录对应的模型当前不在可用清单中；它们会在模型重新上线后继续生效。`) : null
         )
       }

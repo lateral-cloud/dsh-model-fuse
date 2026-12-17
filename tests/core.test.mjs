@@ -8,7 +8,7 @@ import {
   commitsAnswer, DEFAULT_COOLDOWN_MS, DEFAULT_RATE_COOLDOWN_MS, DEFAULT_RISK_COOLDOWN_MS, DEFAULT_AUTH_COOLDOWN_MS,
   DEFAULT_UNAVAILABLE_COOLDOWN_MS, DEFAULT_TIMEOUT_COOLDOWN_MS, DEFAULT_TRANSIENT_COOLDOWN_MS,
 } from '../lib/protocol.js'
-import { estimateRequestTokens, estimateTextTokens, fitsWindow } from '../lib/context.js'
+import { estimateRequestTokens, estimateTextTokens, fitsWindow, projectedPromptTokens } from '../lib/context.js'
 import { FuseStore } from '../lib/store.js'
 import { FuseLlmAdapter } from '../lib/adapter.js'
 import { Continuations } from '../lib/continuation.js'
@@ -28,7 +28,7 @@ function tempFile(t) {
 function harness(t, {
   now = () => Date.now(), members = [['fake', 'a'], ['fake', 'b']], handlers = {}, file,
   windows = {}, images = {}, defaultWindow = 256000, infos = null, storeOptions = {},
-  timeouts = undefined, contextSafetyRatio = undefined,
+  timeouts = undefined, contextSafetyRatio = undefined, contextPressureOf = undefined,
 } = {}) {
   const clock = { now }
   const store = new FuseStore({ file, now: () => clock.now(), logger: { warn() {}, info() {} }, ...storeOptions })
@@ -67,6 +67,7 @@ function harness(t, {
     resolveModelInfo,
     ...(timeouts === undefined ? {} : { timeouts }),
     ...(contextSafetyRatio === undefined ? {} : { contextSafetyRatio }),
+    ...(contextPressureOf === undefined ? {} : { contextPressureOf }),
   })
   return { store, adapter, clock, calls, logger, llm }
 }
@@ -830,6 +831,97 @@ test('runtime context overflow switches members and a request too large for ever
   assert.match(blocked.at(-1).reason.failure.message, /上下文/)
 })
 
+test('token-meter projected prompt tokens replace the local estimate only when projectedTokens is available', async t => {
+  const big = [{ role: 'user', content: 'x'.repeat(4_000_000) }]
+  assert.equal(projectedPromptTokens({ pressureTokens: 100 }), null)
+  assert.equal(projectedPromptTokens({ projectedTokens: 1234.2 }), 1235)
+
+  const metered = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 200000, b: 500000 },
+    contextPressureOf: async () => ({ projectedTokens: 350000, pressureTokens: 300000, contextWindow: 1000000 }),
+    handlers: {
+      a: [{ type: 'text-delta', text: 'a' }, { type: 'finish', reason: { kind: 'stop' } }],
+      b: [{ type: 'text-delta', text: 'b' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  const meteredChunks = await collect(metered.adapter, { messages: big, sessionId: 'metered' })
+  assert.deepEqual(metered.calls.map(c => c.model), ['b'])
+  assert.equal(meteredChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'b')
+  assert.equal(metered.store.memberAvailable('fake', 'a'), true)
+  assert.equal(metered.store.quotaOf('fake', 'a'), null)
+
+  const noProjection = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 500000, b: 500000 },
+    contextPressureOf: async () => ({ pressureTokens: 350000, contextWindow: 1000000 }),
+    handlers: {
+      a: [{ type: 'finish', reason: { kind: 'stop' } }],
+      b: [{ type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  const blocked = await collect(noProjection.adapter, { messages: big, sessionId: 'no-projection' })
+  assert.equal(noProjection.calls.length, 0)
+  assert.equal(blocked.at(-1).reason.kind, 'error')
+  assert.equal(blocked.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.match(blocked.at(-1).reason.failure.message, /当前可用成员中没有能容纳/)
+})
+
+test('token-meter preflight that excludes every member tries the largest window upstream before reporting failure', async t => {
+  const now = 1_800_000_000_000
+  const pressure = async () => ({ projectedTokens: 100000, pressureTokens: 90000, contextWindow: 1000000 })
+
+  const failover = harness(t, {
+    now: () => now,
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 1000, b: 2000 },
+    contextPressureOf: pressure,
+    handlers: {
+      b: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'context too long' } } }],
+      a: [{ type: 'text-delta', text: 'recovered from a' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  const chunks = await collect(failover.adapter, { messages: [{ role: 'user', content: 'hi' }], sessionId: 'trial-session' })
+  assert.deepEqual(failover.calls.map(c => c.model), ['b', 'a'])
+  assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'recovered from a')
+  assert.equal(failover.store.memberAvailable('fake', 'b', now), true)
+  assert.equal(failover.store.quotaOf('fake', 'b'), null)
+  assert.equal(failover.store.snapshot().rotation.primary.bySession['trial-session'].key, keyOf('fake', 'a'))
+
+  const allFail = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 1000, b: 2000 },
+    contextPressureOf: pressure,
+    handlers: {
+      a: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'context too long' } } }],
+      b: [{ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'context too long' } } }],
+    },
+  })
+  const failed = await collect(allFail.adapter, { messages: [{ role: 'user', content: 'hi' }], sessionId: 'trial-fail' })
+  assert.deepEqual(allFail.calls.map(c => c.model), ['b', 'a'])
+  assert.equal(failed.at(-1).reason.kind, 'error')
+  assert.equal(failed.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.match(failed.at(-1).reason.failure.message, /token-meter 预估约 100000 tokens/)
+  assert.match(failed.at(-1).reason.failure.message, /上游报告上下文超限/)
+})
+
+test('compaction requests do not consult token-meter', async t => {
+  let pressureCalls = 0
+  const h = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 2000, b: 20000 },
+    contextPressureOf: async () => { pressureCalls++; return { projectedTokens: 1 } },
+    handlers: {
+      a: [{ type: 'text-delta', text: 'a' }, { type: 'finish', reason: { kind: 'stop' } }],
+      b: [{ type: 'text-delta', text: 'b' }, { type: 'finish', reason: { kind: 'stop' } }],
+    },
+  })
+  const chunks = await collect(h.adapter, { purpose: 'compaction', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(pressureCalls, 0)
+  assert.equal(h.calls.at(-1).model, 'b')
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
 test('image requests skip text-only members while text-only conversations keep them', async t => {
   const { adapter, store, calls } = harness(t, {
     members: [['fake', 'textonly'], ['vision', 'v']],
@@ -1155,6 +1247,32 @@ test('continuation fallback still checks context fitness after the preferred suc
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(second.followups.length, 0)
   assert.equal(second.cont.history.at(-1).reason, 'no free member')
+})
+
+test('token-meter trial continuation accepts a successor whose window fails the local preflight', async t => {
+  const h = harness(t, {
+    members: [['fake', 'a'], ['fake', 'b']],
+    windows: { a: 1000, b: 2000 },
+  })
+  const handlers = new Map()
+  const ctx = { on: (name, fn) => { handlers.set(name, fn); return () => handlers.delete(name) }, agents: { get: () => null } }
+  const cont = new Continuations({ ctx, store: h.store, adapter: h.adapter, logger: { info() {}, warn() {} }, schedule: fn => fn() })
+  const aggregate = h.store.getAggregate('primary')
+  const continuationFit = (trial) => ({
+    need: 100000, ratio: 0.9, requiresImage: false, ...(trial ? { allowOverflowTrial: true } : {}),
+    members: {
+      [keyOf('fake', 'a')]: { window: 1000, reserve: 4096, image: false },
+      [keyOf('fake', 'b')]: { window: 2000, reserve: 4096, image: false },
+    },
+  })
+  assert.deepEqual(
+    cont.pickSuccessor(aggregate, 'cont-trial', { successor: { provider: 'fake', model: 'b' }, continuationFit: continuationFit(true) }),
+    { provider: 'fake', model: 'b' },
+  )
+  assert.equal(
+    cont.pickSuccessor(aggregate, 'cont-strict', { successor: { provider: 'fake', model: 'b' }, continuationFit: continuationFit(false) }),
+    null,
+  )
 })
 
 test('aggregate members declare fixed multi-effort options; fake selection picks the first attempt and failover keeps each member honest', async t => {

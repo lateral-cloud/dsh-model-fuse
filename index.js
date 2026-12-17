@@ -101,11 +101,46 @@ export function apply(ctx, config = {}) {
     sessionBalanceWindowMs: positiveNumber(config.sessionBalanceWindowMinutes, 120) * 60_000,
     logger,
   })
+  let agentsService = null
+  let sessionProjectionsService = null
+  try {
+    ctx.inject(['agents'], scope => {
+      agentsService = scope.agents ?? scope.get?.('agents') ?? null
+    })
+  } catch { /* the agents service is preferred, not required for routing */ }
+  try {
+    ctx.inject(['sessionProjections'], scope => {
+      sessionProjectionsService = scope.sessionProjections ?? scope.get?.('sessionProjections') ?? null
+    })
+  } catch { /* token-meter preflight is optional; the local estimate remains the fallback */ }
+  const agentsOf = () => {
+    try {
+      if (agentsService && typeof agentsService.get === 'function') return agentsService
+      const fromScope = typeof ctx.get === 'function' ? ctx.get('agents') : null
+      if (fromScope && typeof fromScope.get === 'function') return fromScope
+      return ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents : null
+    } catch { return null }
+  }
+  const contextPressureOf = sessionId => {
+    try {
+      const agents = agentsOf()
+      const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null
+      const session = agent?.session
+      if (!session) return null
+      const projections = sessionProjectionsService
+        ?? (typeof ctx.get === 'function' ? ctx.get('sessionProjections') : null)
+      if (!projections || typeof projections.getProjections !== 'function') return null
+      const snapshot = projections.getProjections(session, ['contextPressure'])
+      const value = snapshot?.values?.contextPressure
+      return value && typeof value === 'object' ? value : null
+    } catch { return null }
+  }
   const adapter = new FuseLlmAdapter({
     store, logger,
     timeouts,
     providerName: normalizeProviderName(config.providerName, PROVIDER_NAME),
     contextSafetyRatio: positiveNumber(config.contextSafetyRatio, 0.9),
+    contextPressureOf,
     llm: {
       stream: options => ctx.llm.stream(options),
       listProviders: () => ctx.llm.listProviders(),
@@ -121,20 +156,6 @@ export function apply(ctx, config = {}) {
   const continuations = new Continuations({
     ctx, store, adapter, logger,
   })
-  let agentsService = null
-  try {
-    ctx.inject(['agents'], scope => {
-      agentsService = scope.agents ?? scope.get?.('agents') ?? null
-    })
-  } catch { /* the agents service is preferred, not required for routing */ }
-  const agentsOf = () => {
-    try {
-      if (agentsService && typeof agentsService.get === 'function') return agentsService
-      const fromScope = typeof ctx.get === 'function' ? ctx.get('agents') : null
-      if (fromScope && typeof fromScope.get === 'function') return fromScope
-      return ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents : null
-    } catch { return null }
-  }
   /**
    * Session-scoped model switch used by the Settings selector and the native
    * picker for aggregate member models. Unlike remote.session.selectModel it

@@ -60,6 +60,22 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
       ctx.provide('agents', { get: sessionId => agents.get(sessionId) ?? null })
     },
   })
+  const pressureBySession = new Map()
+  await root.plugin({
+    name: 'test-session-projections',
+    apply(ctx) {
+      ctx.provide('sessionProjections', {
+        getProjections(session, keys) {
+          const values = {}
+          if (keys === undefined || keys.includes('contextPressure')) {
+            const pressure = pressureBySession.get(session)
+            if (pressure !== undefined) values.contextPressure = pressure
+          }
+          return { asOfSeq: 0, values, meta: {} }
+        },
+      })
+    },
+  })
   let route = null
   await root.plugin({
     name: 'test-webserver',
@@ -127,7 +143,7 @@ async function boot(t, providers, handlers = {}, stateDir = null, config = {}) {
   })
   return {
     root, fiber, call, calls, temp,
-    agents, defaultSaves,
+    agents, defaultSaves, pressureBySession,
     stateFile: path.join(temp, 'model-fuse', 'state.json'),
     async nativeCatalog() { return root.modelController.catalog() },
     async nativeStream(model, options = {}) {
@@ -554,4 +570,32 @@ test('real DSH: session-model switches one live conversation, validates targets 
   assert.equal(answer.at(-1).reason.kind, 'stop', JSON.stringify(answer))
   assert.deepEqual([fuse.calls.at(-1).provider, fuse.calls.at(-1).model, fuse.calls.at(-1).reasoningEffort], ['p1', 'a', 'high'])
   assert.deepEqual(fuse.defaultSaves, [])
+})
+
+test('real DSH: token-meter projected prompt tokens drive context admission through sessionProjections', hostRuntime, async t => {
+  const fuse = await boot(t, {
+    'our-free-model': [
+      { id: 'free-a', name: 'Free A', context: 200000 },
+      { id: 'free-b', name: 'Free B', context: 500000 },
+    ],
+  })
+  const created = await fuse.call('POST', '/aggregates', { aggregate: {
+    name: 'Metered', members: [
+      { provider: 'our-free-model', model: 'free-a' },
+      { provider: 'our-free-model', model: 'free-b' },
+    ],
+  } })
+  assert.equal(created.status, 200, JSON.stringify(created.body))
+  const id = created.body.aggregate.id
+  const fakeA = fakeModelId(id, { provider: 'our-free-model', model: 'free-a' })
+  const session = { id: 'metered-session' }
+  fuse.agents.set('metered-session', { id: 'metered-session', session, model: { current: () => ({ provider: PROVIDER_ID, model: fakeA }) } })
+  fuse.pressureBySession.set(session, { projectedTokens: 350000, pressureTokens: 300000, contextWindow: 200000 })
+
+  const chunks = await fuse.nativeStream(fakeA, {
+    sessionId: 'metered-session',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(4_000_000) }] }],
+  })
+  assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks))
+  assert.equal(fuse.calls.at(-1).model, 'free-b')
 })

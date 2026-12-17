@@ -156,7 +156,7 @@ test('client bundle parses, registers settings, a compact input-right aggregate 
   assert.equal(registered.some(item => String(item.options.name).includes('model.options') || String(item.options.name).includes('model.pane')), false, 'native model menu is left to the host')
 })
 
-test('aggregate selector menu contains only 无聚合 and enabled aggregate names', () => {
+test('aggregate selector menu contains only 非聚合 and enabled aggregate names', () => {
   const { exported } = loadClient()
   const t = exported.__test
   const options = t.aggregateMenuOptions({
@@ -168,7 +168,7 @@ test('aggregate selector menu contains only 无聚合 and enabled aggregate name
     ],
   })
   assert.deepEqual(JSON.parse(JSON.stringify(options)), [
-    { value: '', label: '无聚合' },
+    { value: '', label: '非聚合' },
     { value: 'main', label: '主力模型池' },
     { value: 'backup', label: '备用池' },
   ])
@@ -182,7 +182,7 @@ test('aggregate selector menu contains only 无聚合 and enabled aggregate name
     ],
   })
   assert.deepEqual(JSON.parse(JSON.stringify(items)), [
-    { id: t.NO_AGGREGATE_ITEM, label: '无聚合' },
+    { id: t.NO_AGGREGATE_ITEM, label: '非聚合' },
     { id: 'main', label: '主力模型池' },
   ])
   assert.equal(t.NO_AGGREGATE_ITEM, '__none__')
